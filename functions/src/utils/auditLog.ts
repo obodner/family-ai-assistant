@@ -1,0 +1,57 @@
+import * as logger from "firebase-functions/logger";
+
+export type AuditEvent =
+  | "whatsapp.message.accepted"
+  | "whatsapp.message.ignored"
+  | "whatsapp.message.rejected"
+  | "auth.magic_link.issued"
+  | "auth.magic_link.rate_limited"
+  | "auth.magic_link.verified"
+  | "auth.magic_link.rejected"
+  | "auth.logout"
+  | "oauth.started"
+  | "oauth.connected"
+  | "oauth.rejected"
+  | "oauth.disconnected"
+  | "prefs.updated"
+  | "family.member_removed";
+
+export interface AuditMetadata {
+  userId?: string;
+  messageId?: string;
+  routingMode?: string;
+  statusCode?: number;
+  reason?: string;
+  grantedScopes?: string[];
+  preferences?: {
+    gmailEnabled: boolean;
+    calendarEnabled: boolean;
+    tasksEnabled: boolean;
+    familySharedEnabled: boolean;
+  };
+}
+
+/**
+ * Emits a structured, zero-PII audit log entry to Cloud Logging.
+ * Never pass raw phone numbers, emails, message bodies, or tokens.
+ *
+ * @param {AuditEvent} event Canonical dot-delimited event name.
+ * @param {AuditMetadata} metadata Non-PII operational metadata.
+ * @param {"info" | "warn"} level Log severity level.
+ */
+export function logAction(
+  event: AuditEvent,
+  metadata: AuditMetadata = {},
+  level: "info" | "warn" = "info"
+): void {
+  const payload = {
+    event,
+    timestamp: new Date().toISOString(),
+    ...metadata,
+  };
+  if (level === "warn") {
+    logger.warn(event, payload);
+  } else {
+    logger.info(event, payload);
+  }
+}

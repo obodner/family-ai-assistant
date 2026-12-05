@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Family AI Assistant — הגדרות</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>העוזר המשפחתי</h1>
+      <p class="subtitle">ניהול חיבור Google והרשאות גישה פרטיות</p>
+    </header>
+
+    <section id="status-banner" class="banner hidden" role="status"></section>
+
+    <section id="magic-link-card" class="card hidden">
+      <h2>אימות כניסה חד-פעמי</h2>
+      <p>לחץ/י כדי לפתוח את הגדרות החשבון שלך בצורה מאובטחת.</p>
+      <button id="verify-token-btn" class="btn primary" type="button">
+        המשך להגדרות
+      </button>
+    </section>
+
+    <section id="unauth-card" class="card hidden">
+      <h2>נדרש קישור כניסה</h2>
+      <p>שלח/י <strong>הגדרות</strong> בצ׳אט ה-WhatsApp של העוזר כדי לקבל קישור כניסה חדש (תקף ל-10 דקות).</p>
+    </section>
+
+    <section id="settings-card" class="card hidden">
+      <div class="identity-box">
+        <div>
+          <span class="label">מחובר/ת בתור:</span>
+          <strong id="user-name"></strong>
+          <span id="user-phone" class="muted"></span>
+        </div>
+        <button id="logout-btn" class="btn ghost" type="button">התנתק</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="oauth-section">
+        <h2>חשבון Google (גישה לקריאה בלבד)</h2>
+        <p id="oauth-status" class="muted"></p>
+        <div class="actions">
+          <a id="connect-google-btn" class="btn primary" href="/assistant/oauth/start">
+            חבר חשבון Google
+          </a>
+          <button id="disconnect-google-btn" class="btn danger hidden" type="button">
+            נתק חשבון Google
+          </button>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <form id="preferences-form" class="prefs-form">
+        <h2>הרשאות כלים</h2>
+
+        <label class="toggle-row">
+          <span>
+            <strong>Gmail (קריאה בלבד)</strong>
+            <small class="muted">סיכום וחיפוש הודעות דואר</small>
+          </span>
+          <input id="toggle-gmail" type="checkbox" />
+        </label>
+
+        <label class="toggle-row">
+          <span>
+            <strong>Google Calendar (קריאה בלבד)</strong>
+            <small class="muted">צפייה בלוח הזמנים האישי</small>
+          </span>
+          <input id="toggle-calendar" type="checkbox" />
+        </label>
+
+        <label class="toggle-row">
+          <span>
+            <strong>Google Tasks (קריאה בלבד)</strong>
+            <small class="muted">צפייה במשימות האישיות</small>
+          </span>
+          <input id="toggle-tasks" type="checkbox" />
+        </label>
+
+        <label class="toggle-row">
+          <span>
+            <strong>מרחב משפחתי משותף</strong>
+            <small class="muted">גישה לרשימות ואירועים משותפים של המשפחה בלבד</small>
+          </span>
+          <input id="toggle-family" type="checkbox" />
+        </label>
+
+        <button id="save-prefs-btn" class="btn primary" type="submit">
+          שמור הגדרות
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

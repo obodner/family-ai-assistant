@@ -1,0 +1,72 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isFamilyMember(familyId) {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/families/$(familyId))
+        && request.auth.uid in get(/databases/$(database)/documents/families/$(familyId)).data.memberIds;
+    }
+
+    // Default deny all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // User profile & phone mapping (writes restricted to Admin SDK)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow write: if false;
+
+      // User tool toggles & persona preferences
+      match /config/{docId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      // KMS-encrypted OAuth tokens: strictly backend Admin SDK only
+      match /secrets/{docId} {
+        allow read, write: if false;
+      }
+
+      // Conversation context & routing state (writes restricted to Admin SDK)
+      match /sessions/{sessionId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
+    }
+
+    // Family metadata & member UID list (writes restricted to Admin SDK)
+    match /families/{familyId} {
+      allow read: if isAuthenticated()
+        && request.auth.uid in resource.data.memberIds;
+      allow write: if false;
+    }
+
+    // Shared family space (lists, events)
+    match /family_shared/{familyId}/{subcollection}/{docId} {
+      allow read, write: if isFamilyMember(familyId);
+    }
+
+    // Backend-only auth collections (explicitly locked down)
+    match /magic_links/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /web_sessions/{sessionIdHash} {
+      allow read, write: if false;
+    }
+
+    match /oauth_states/{stateHash} {
+      allow read, write: if false;
+    }
+  }
+}
