@@ -8,20 +8,44 @@ export type AuditEvent =
   | "auth.magic_link.rate_limited"
   | "auth.magic_link.verified"
   | "auth.magic_link.rejected"
+  | "auth.google_signin"
   | "auth.logout"
+  | "auth.logout_all"
+  | "auth.step_up_required"
   | "oauth.started"
   | "oauth.connected"
   | "oauth.rejected"
   | "oauth.disconnected"
+  | "oauth.token_expired"
+  | "oauth.scope_reduced"
   | "prefs.updated"
-  | "family.member_removed";
+  | "family.member_removed"
+  | "chat.message.enqueued"
+  | "chat.message.duplicate"
+  | "chat.message.rate_limited"
+  | "llm.turn.completed"
+  | "tool.executed"
+  | "tool.blocked"
+  | "action.proposed"
+  | "action.approved"
+  | "action.rejected"
+  | "action.executed"
+  | "push.subscribed"
+  | "push.sent";
 
 export interface AuditMetadata {
   userId?: string;
   messageId?: string;
+  actionId?: string;
   routingMode?: string;
   statusCode?: number;
   reason?: string;
+  model?: string;
+  toolName?: string;
+  boundTools?: string[];
+  toolCallsCount?: number;
+  resultCount?: number;
+  durationMs?: number;
   grantedScopes?: string[];
   preferences?: {
     gmailEnabled: boolean;

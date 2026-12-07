@@ -12,8 +12,10 @@ import {
   ALLOWED_OAUTH_SCOPES,
   AllowedOAuthScope,
   GoogleOAuthSecret,
+  OAUTH_IDENTITY_SCOPES,
   OAUTH_REQUEST_SCOPES,
   OAuthStateDoc,
+  UserPreferences,
   UserProfile,
 } from "../types/schema.js";
 import {decryptToken, encryptToken, KmsClientLike} from "../utils/kms.js";
@@ -21,6 +23,7 @@ import {logAction} from "../utils/auditLog.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
   getAllowedOrigins,
+  isRecentAuth,
   MagicLinkDeps,
   resolveSession,
   sha256Hex,
@@ -159,12 +162,51 @@ export async function handleOAuthStart(
   await deps.db.collection("oauth_states").doc(stateHash).set(stateDoc);
   logAction("oauth.started", {userId: session.userId});
 
+  const upgrade =
+    typeof req.query.upgrade === "string" ? req.query.upgrade : "";
+  const reduceMode = req.query.mode === "reduce";
+
+  if (reduceMode) {
+    await disconnectUserGoogleAccount(deps, session.userId, false);
+    logAction("oauth.scope_reduced", {userId: session.userId});
+  }
+
+  let requestedScopes: string[] = [...OAUTH_REQUEST_SCOPES];
+  let includeGranted = false;
+
+  if (upgrade === "calendar_act") {
+    requestedScopes = ["https://www.googleapis.com/auth/calendar.events"];
+    includeGranted = true;
+  } else if (upgrade === "tasks_act") {
+    requestedScopes = ["https://www.googleapis.com/auth/tasks"];
+    includeGranted = true;
+  } else if (reduceMode) {
+    const prefSnap = await deps.db
+      .collection("users")
+      .doc(session.userId)
+      .collection("config")
+      .doc("preferences")
+      .get();
+    const prefs =
+      (prefSnap.data() as Partial<UserPreferences> | undefined) ?? {};
+    requestedScopes = [...OAUTH_IDENTITY_SCOPES];
+    if (prefs.gmailEnabled || prefs.gmailLevel === "read") {
+      requestedScopes.push("https://www.googleapis.com/auth/gmail.readonly");
+    }
+    if (prefs.calendarEnabled || prefs.calendarLevel === "read") {
+      requestedScopes.push("https://www.googleapis.com/auth/calendar.readonly");
+    }
+    if (prefs.tasksEnabled || prefs.tasksLevel === "read") {
+      requestedScopes.push("https://www.googleapis.com/auth/tasks.readonly");
+    }
+  }
+
   const client = deps.createOAuthClient();
   const authUrl = client.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
-    include_granted_scopes: false,
-    scope: [...OAUTH_REQUEST_SCOPES],
+    include_granted_scopes: includeGranted,
+    scope: requestedScopes,
     state: rawState,
     code_challenge: codeChallenge,
     code_challenge_method: CodeChallengeMethod.S256,
@@ -252,7 +294,24 @@ export async function handleOAuthCallback(
 
   const tokenToRevoke = tokens.refresh_token || tokens.access_token || "";
   const scopeCheck = validateGrantedScopes(tokens.scope || "");
-  if (!scopeCheck.valid) {
+
+  // Verify granted write scopes are allowed by the user's capability config
+  const prefSnap = await deps.db
+    .collection("users")
+    .doc(session.userId)
+    .collection("config")
+    .doc("preferences")
+    .get();
+  const curPrefs =
+    (prefSnap.data() as Partial<UserPreferences> | undefined) ?? {};
+  const grantedSetCheck = new Set<string>(scopeCheck.granted);
+  const writeScopeMismatch =
+    (grantedSetCheck.has("https://www.googleapis.com/auth/calendar.events") &&
+      curPrefs.calendarLevel !== "act") ||
+    (grantedSetCheck.has("https://www.googleapis.com/auth/tasks") &&
+      curPrefs.tasksLevel !== "act");
+
+  if (!scopeCheck.valid || writeScopeMismatch) {
     if (tokenToRevoke) {
       try {
         await client.revokeToken(tokenToRevoke);
@@ -342,17 +401,32 @@ export async function handleOAuthCallback(
     .doc("google_oauth")
     .set(secretDoc);
 
-  // Disable toggles for any optional read-only scopes not granted
+  // Disable toggles for any optional read-only/write scopes not granted
   const grantedSet = new Set<string>(scopeCheck.granted);
-  const prefUpdates: Record<string, boolean> = {};
-  if (!grantedSet.has("https://www.googleapis.com/auth/gmail.readonly")) {
+  const hasGmail = grantedSet.has("https://www.googleapis.com/auth/gmail.readonly");
+  const hasCalWrite = grantedSet.has(
+    "https://www.googleapis.com/auth/calendar.events"
+  );
+  const hasCalRead =
+    hasCalWrite ||
+    grantedSet.has("https://www.googleapis.com/auth/calendar.readonly");
+  const hasTasksWrite = grantedSet.has("https://www.googleapis.com/auth/tasks");
+  const hasTasksRead =
+    hasTasksWrite ||
+    grantedSet.has("https://www.googleapis.com/auth/tasks.readonly");
+
+  const prefUpdates: Record<string, unknown> = {};
+  if (!hasGmail) {
     prefUpdates.gmailEnabled = false;
+    prefUpdates.gmailLevel = "off";
   }
-  if (!grantedSet.has("https://www.googleapis.com/auth/calendar.readonly")) {
+  if (!hasCalRead) {
     prefUpdates.calendarEnabled = false;
+    prefUpdates.calendarLevel = "off";
   }
-  if (!grantedSet.has("https://www.googleapis.com/auth/tasks.readonly")) {
+  if (!hasTasksRead) {
     prefUpdates.tasksEnabled = false;
+    prefUpdates.tasksLevel = "off";
   }
   if (Object.keys(prefUpdates).length > 0) {
     await deps.db
@@ -435,16 +509,31 @@ export async function disconnectUserGoogleAccount(
     );
 
   if (revokeAllSessions) {
-    const sessionsSnap = await deps.db
-      .collection("web_sessions")
-      .where("userId", "==", userId)
-      .get();
+    const [sessionsSnap, subsSnap] = await Promise.all([
+      deps.db.collection("web_sessions").where("userId", "==", userId).get(),
+      deps.db
+        .collection("users")
+        .doc(userId)
+        .collection("push_subscriptions")
+        .get(),
+    ]);
     const batch = deps.db.batch();
     for (const docSnap of sessionsSnap.docs) {
       batch.delete(docSnap.ref);
     }
+    for (const docSnap of subsSnap.docs) {
+      batch.delete(docSnap.ref);
+    }
     await batch.commit();
   }
+
+  // Purge session history on disconnect / member removal
+  await deps.db
+    .collection("users")
+    .doc(userId)
+    .collection("sessions")
+    .doc("active")
+    .delete();
 
   logAction("oauth.disconnected", {userId});
 }
@@ -476,6 +565,16 @@ export async function handleOAuthDisconnect(
   const session = await resolveSession(req, deps);
   if (!session) {
     res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  if (!isRecentAuth(session, nowMs)) {
+    logAction("auth.step_up_required", {
+      userId: session.userId,
+      statusCode: 403,
+    }, "warn");
+    res.status(403).json({error: "Recent authentication required"});
     return;
   }
 

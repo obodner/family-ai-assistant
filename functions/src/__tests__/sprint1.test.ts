@@ -596,7 +596,7 @@ describe("Sprint 1: OAuth PKCE, Scopes, KMS AAD & Disconnect", () => {
       deps
     );
     expect(prefRes.statusCode).toBe(200);
-    expect(prefRes.body).toEqual({
+    expect(prefRes.body).toMatchObject({
       status: "updated",
       preferences: {
         gmailEnabled: true,

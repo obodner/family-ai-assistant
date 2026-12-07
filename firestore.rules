@@ -42,6 +42,15 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow write: if false;
       }
+
+      // Per-user turn locks & push subscriptions (Admin SDK only)
+      match /locks/{docId} {
+        allow read, write: if false;
+      }
+
+      match /push_subscriptions/{deviceId} {
+        allow read, write: if false;
+      }
     }
 
     // Family metadata & member UID list (writes restricted to Admin SDK)
@@ -66,6 +75,14 @@ service cloud.firestore {
     }
 
     match /oauth_states/{stateHash} {
+      allow read, write: if false;
+    }
+
+    match /processed_messages/{messageId} {
+      allow read, write: if false;
+    }
+
+    match /pending_actions/{actionId} {
       allow read, write: if false;
     }
   }

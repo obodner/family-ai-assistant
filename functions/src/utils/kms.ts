@@ -2,7 +2,7 @@ import {KeyManagementServiceClient} from "@google-cloud/kms";
 
 const DEFAULT_KMS_KEY_NAME =
   "projects/familyai-assistant/locations/me-west1/" +
-  "keyRings/assistant-keyring/cryptoKeys/oauth-token-key";
+  "keyRings/family-assistant-keyring/cryptoKeys/oauth-token-key";
 
 export interface KmsClientLike {
   encrypt(request: {
@@ -35,7 +35,11 @@ function getDefaultKmsClient(): KeyManagementServiceClient {
  * @return {string} KMS key resource path.
  */
 export function getKmsKeyName(): string {
-  return process.env.KMS_OAUTH_KEY_NAME || DEFAULT_KMS_KEY_NAME;
+  return (
+    process.env.KMS_OAUTH_KEY_NAME ||
+    process.env.KMS_KEY_RESOURCE ||
+    DEFAULT_KMS_KEY_NAME
+  );
 }
 
 /**

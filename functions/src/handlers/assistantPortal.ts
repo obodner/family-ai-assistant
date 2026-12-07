@@ -5,6 +5,8 @@ import * as logger from "firebase-functions/logger";
 import {defineSecret} from "firebase-functions/params";
 import {onDocumentUpdated} from "firebase-functions/v2/firestore";
 import {onRequest, Request} from "firebase-functions/v2/https";
+import {onTaskDispatched} from "firebase-functions/v2/tasks";
+import {getFunctions} from "firebase-admin/functions";
 import {
   Family,
   GoogleOAuthSecret,
@@ -16,12 +18,30 @@ import {logAction} from "../utils/auditLog.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
   getAllowedOrigins,
+  GoogleSignInDeps,
+  handleGoogleSignIn,
   handleLogout,
+  handleLogoutAll,
   handleVerifyMagicLink,
   MagicLinkDeps,
   resolveSession,
   verifyAllowedOrigin,
 } from "./magicLink.js";
+import {
+  ActionDeps,
+  handleApproveAction,
+  handleEditAction,
+  handleRejectAction,
+} from "./actions.js";
+import {
+  ChatDeps,
+  handleChatHistoryGet,
+  handleChatPost,
+  handlePushSubscribe,
+  processAssistantTurn,
+  sendDefaultWebPush,
+  TurnTaskPayload,
+} from "./chat.js";
 import {
   buildGoogleOAuthClient,
   disconnectUserGoogleAccount,
@@ -35,6 +55,7 @@ export const googleOAuthClientId = defineSecret("GOOGLE_OAUTH_CLIENT_ID");
 export const googleOAuthClientSecret = defineSecret(
   "GOOGLE_OAUTH_CLIENT_SECRET"
 );
+export const vapidPrivateKey = defineSecret("VAPID_PRIVATE_KEY");
 
 const DEFAULT_REDIRECT_URI =
   "https://assistant.mytiktak.com/assistant/oauth/callback";
@@ -106,16 +127,45 @@ export async function handleGetPreferences(
     (secretSnap.data() as GoogleOAuthSecret) :
     null;
 
+  const granted = new Set<string>(secret ? secret.scopes : []);
+  const grantedGmail = granted.has(
+    "https://www.googleapis.com/auth/gmail.readonly"
+  ) ? "read" : "off";
+  const grantedCal = granted.has(
+    "https://www.googleapis.com/auth/calendar.events"
+  ) ? "act" : (granted.has(
+      "https://www.googleapis.com/auth/calendar.readonly"
+    ) ? "read" : "off");
+  const grantedTasks = granted.has(
+    "https://www.googleapis.com/auth/tasks"
+  ) ? "act" : (granted.has(
+      "https://www.googleapis.com/auth/tasks.readonly"
+    ) ? "read" : "off");
+
+  const gmailLevel = prefs.gmailLevel ?? (prefs.gmailEnabled ? "read" : "off");
+  const calendarLevel =
+    prefs.calendarLevel ?? (prefs.calendarEnabled ? "read" : "off");
+  const tasksLevel = prefs.tasksLevel ?? (prefs.tasksEnabled ? "read" : "off");
+
   res.status(200).json({
     displayName: profile.displayName,
     maskedPhone: maskPhone(profile.phoneE164),
     googleConnected: Boolean(secret),
+    needsReconnect: Boolean(secret?.needsReconnect),
     grantedScopes: secret ? secret.scopes : [],
+    grantedLevels: {
+      gmail: grantedGmail,
+      calendar: grantedCal,
+      tasks: grantedTasks,
+    },
     preferences: {
-      gmailEnabled: prefs.gmailEnabled ?? false,
-      calendarEnabled: prefs.calendarEnabled ?? false,
-      tasksEnabled: prefs.tasksEnabled ?? false,
-      familySharedEnabled: prefs.familySharedEnabled ?? true,
+      gmailEnabled: gmailLevel === "read",
+      calendarEnabled: calendarLevel !== "off",
+      tasksEnabled: tasksLevel !== "off",
+      gmailLevel,
+      calendarLevel,
+      tasksLevel,
+      familySharedEnabled: prefs.familySharedEnabled ?? false,
       systemPromptCustom: prefs.systemPromptCustom ?? "",
     },
   });
@@ -169,16 +219,45 @@ export async function handleUpdatePreferences(
       []
   );
 
+  const hasGmailRead = grantedSet.has(
+    "https://www.googleapis.com/auth/gmail.readonly"
+  );
+  const hasCalWrite = grantedSet.has(
+    "https://www.googleapis.com/auth/calendar.events"
+  );
+  const hasCalRead =
+    hasCalWrite ||
+    grantedSet.has("https://www.googleapis.com/auth/calendar.readonly");
+  const hasTasksWrite = grantedSet.has(
+    "https://www.googleapis.com/auth/tasks"
+  );
+  const hasTasksRead =
+    hasTasksWrite ||
+    grantedSet.has("https://www.googleapis.com/auth/tasks.readonly");
+
+  const reqGmail =
+    parsed.data.gmailLevel ?? (parsed.data.gmailEnabled ? "read" : "off");
+  const reqCal =
+    parsed.data.calendarLevel ??
+    (parsed.data.calendarEnabled ? "read" : "off");
+  const reqTasks =
+    parsed.data.tasksLevel ?? (parsed.data.tasksEnabled ? "read" : "off");
+
+  // Persist the user's desired "Allowed by you" levels; tools & executors
+  // still enforce that the matching Google OAuth scope is actually granted.
+  const gmailLevel = reqGmail === "read" ? "read" : "off";
+  const calendarLevel =
+    reqCal === "act" ? "act" : reqCal === "read" ? "read" : "off";
+  const tasksLevel =
+    reqTasks === "act" ? "act" : reqTasks === "read" ? "read" : "off";
+
   const sanitizedPrefs: UserPreferences = {
-    gmailEnabled:
-      parsed.data.gmailEnabled &&
-      grantedSet.has("https://www.googleapis.com/auth/gmail.readonly"),
-    calendarEnabled:
-      parsed.data.calendarEnabled &&
-      grantedSet.has("https://www.googleapis.com/auth/calendar.readonly"),
-    tasksEnabled:
-      parsed.data.tasksEnabled &&
-      grantedSet.has("https://www.googleapis.com/auth/tasks.readonly"),
+    gmailEnabled: gmailLevel === "read" && hasGmailRead,
+    calendarEnabled: calendarLevel !== "off" && hasCalRead,
+    tasksEnabled: tasksLevel !== "off" && hasTasksRead,
+    gmailLevel,
+    calendarLevel,
+    tasksLevel,
     familySharedEnabled: parsed.data.familySharedEnabled,
     ...(parsed.data.systemPromptCustom !== undefined ?
       {systemPromptCustom: parsed.data.systemPromptCustom} :
@@ -209,13 +288,17 @@ export async function handleUpdatePreferences(
  * @return {express.Express} Configured Express app.
  */
 export function createAssistantApp(
-  getDeps: () => OAuthDeps
+  getDeps: () => OAuthDeps & ChatDeps & GoogleSignInDeps & ActionDeps
 ): express.Express {
   const app = express();
   app.use(express.json({limit: "32kb"}));
 
   const wrap = (
-    fn: (req: Request, res: Response, deps: OAuthDeps) => Promise<void>
+    fn: (
+      req: Request,
+      res: Response,
+      deps: OAuthDeps & ChatDeps & GoogleSignInDeps & ActionDeps
+    ) => Promise<void>
   ) => {
     return async (req: ExpressRequest, res: Response) => {
       try {
@@ -229,10 +312,44 @@ export function createAssistantApp(
     };
   };
 
+  app.get("/assistant/api/auth/config", wrap(async (_req, res, deps) => {
+    res.status(200).json({googleClientId: deps.clientId});
+  }));
   app.post("/assistant/auth/verify", wrap(handleVerifyMagicLink));
+  app.post("/assistant/auth/google", wrap(handleGoogleSignIn));
   app.post("/assistant/auth/logout", wrap(handleLogout));
+  app.post("/assistant/auth/logout-all", wrap(handleLogoutAll));
   app.get("/assistant/api/preferences", wrap(handleGetPreferences));
   app.post("/assistant/api/preferences", wrap(handleUpdatePreferences));
+  app.get("/assistant/api/chat", wrap(handleChatHistoryGet));
+  app.post("/assistant/api/chat", wrap(handleChatPost));
+  app.post(
+    "/assistant/api/actions/:actionId/approve",
+    (req, res) => wrap((r, s, d) =>
+      handleApproveAction(r, s, d, req.params.actionId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/actions/:actionId/reject",
+    (req, res) => wrap((r, s, d) =>
+      handleRejectAction(r, s, d, req.params.actionId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/actions/:actionId/edit",
+    (req, res) => wrap((r, s, d) =>
+      handleEditAction(r, s, d, req.params.actionId)
+    )(req, res)
+  );
+  app.get("/assistant/api/push/vapid-key", wrap(async (req, res, deps) => {
+    const session = await resolveSession(req, deps);
+    if (!session) {
+      res.status(401).json({error: "Unauthorized"});
+      return;
+    }
+    res.status(200).json({publicKey: process.env.VAPID_PUBLIC_KEY || ""});
+  }));
+  app.post("/assistant/api/push/subscribe", wrap(handlePushSubscribe));
   app.get("/assistant/oauth/start", wrap(handleOAuthStart));
   app.get("/assistant/oauth/callback", wrap(handleOAuthCallback));
   app.post("/assistant/oauth/disconnect", wrap(handleOAuthDisconnect));
@@ -245,11 +362,34 @@ const assistantApp = createAssistantApp(() => {
   const clientSecret = googleOAuthClientSecret.value();
   const redirectUri =
     process.env.GOOGLE_OAUTH_REDIRECT_URI || DEFAULT_REDIRECT_URI;
+  const db = getDefaultFirestore();
   return {
-    db: getDefaultFirestore(),
+    db,
     clientId,
+    clientSecret,
     createOAuthClient: () =>
       buildGoogleOAuthClient(clientId, clientSecret, redirectUri),
+    verifyGoogleIdToken: async (idToken: string) => {
+      const client = buildGoogleOAuthClient(
+        clientId,
+        clientSecret,
+        redirectUri
+      );
+      const ticket = await client.verifyIdToken({
+        idToken,
+        audience: clientId,
+      });
+      const p = ticket.getPayload();
+      return p ?
+        {email: p.email, emailVerified: p.email_verified, sub: p.sub} :
+        null;
+    },
+    enqueueTurn: async (payload: TurnTaskPayload) => {
+      const queue = getFunctions().taskQueue(
+        "locations/europe-west1/functions/processAssistantTurnTask"
+      );
+      await queue.enqueue(payload);
+    },
   };
 });
 
@@ -303,5 +443,33 @@ export const onFamilyMemberRemoved = onDocumentUpdated(
       await disconnectUserGoogleAccount(deps, userId, true);
       logAction("family.member_removed", {userId});
     }
+  }
+);
+
+/**
+ * Cloud Tasks worker executing a single assistant turn in Vertex AI eu.
+ */
+export const processAssistantTurnTask = onTaskDispatched(
+  {
+    region: "europe-west1",
+    retryConfig: {maxAttempts: 3, minBackoffSeconds: 5},
+    rateLimits: {maxConcurrentDispatches: 20},
+    secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
+  },
+  async (req) => {
+    const payload = req.data as TurnTaskPayload;
+    const projectId = process.env.GCLOUD_PROJECT || "familyai-assistant";
+    const privKey = vapidPrivateKey.value();
+    await processAssistantTurn(
+      {
+        db: getDefaultFirestore(),
+        projectId,
+        clientId: googleOAuthClientId.value(),
+        clientSecret: googleOAuthClientSecret.value(),
+        sendWebPush: (sub, pushPayload) =>
+          sendDefaultWebPush(sub, pushPayload, privKey),
+      },
+      payload
+    );
   }
 );

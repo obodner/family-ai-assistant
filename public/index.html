@@ -4,100 +4,169 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
-  <title>Family AI Assistant — הגדרות</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <meta name="theme-color" content="#2563eb" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/logo.png" type="image/png" />
+  <link rel="apple-touch-icon" href="/logo.png" />
+  <title>העוזר האישי</title>
+  <link rel="stylesheet" href="/styles.css?v=5" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <main class="container">
-    <header class="header">
-      <h1>העוזר המשפחתי</h1>
-      <p class="subtitle">ניהול חיבור Google והרשאות גישה פרטיות</p>
+    <header class="header brand-header">
+      <img src="/logo.png" alt="TikTak" class="brand-logo" />
+      <div>
+        <h1 id="page-title">העוזר האישי</h1>
+        <p class="subtitle">צ׳אט פרטי, התראות והרשאות Google</p>
+      </div>
     </header>
 
     <section id="status-banner" class="banner hidden" role="status"></section>
 
     <section id="magic-link-card" class="card hidden">
       <h2>אימות כניסה חד-פעמי</h2>
-      <p>לחץ/י כדי לפתוח את הגדרות החשבון שלך בצורה מאובטחת.</p>
+      <p>לחץ/י כדי לפתוח את הצ׳אט והגדרות החשבון בצורה מאובטחת.</p>
       <button id="verify-token-btn" class="btn primary" type="button">
-        המשך להגדרות
+        המשך לעוזר
       </button>
     </section>
 
     <section id="unauth-card" class="card hidden">
-      <h2>נדרש קישור כניסה</h2>
-      <p>שלח/י <strong>הגדרות</strong> בצ׳אט ה-WhatsApp של העוזר כדי לקבל קישור כניסה חדש (תקף ל-10 דקות).</p>
+      <h2>נדרשת התחברות</h2>
+      <p>התחבר/י עם חשבון Google המאושר שלך או דרך קישור כניסה.</p>
+      <div id="gsi-btn" class="gsi-wrap"></div>
     </section>
 
-    <section id="settings-card" class="card hidden">
-      <div class="identity-box">
-        <div>
-          <span class="label">מחובר/ת בתור:</span>
-          <strong id="user-name"></strong>
-          <span id="user-phone" class="muted"></span>
+    <section id="app-shell" class="hidden">
+      <nav class="tabs">
+        <button id="tab-chat" class="tab active" type="button">צ׳אט</button>
+        <button id="tab-settings" class="tab" type="button">הגדרות</button>
+      </nav>
+
+      <section id="chat-card" class="card">
+        <div class="chat-box-wrap">
+          <div id="floating-date" class="floating-date"></div>
+          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
         </div>
-        <button id="logout-btn" class="btn ghost" type="button">התנתק</button>
-      </div>
+        <div id="pending-actions" class="pending-actions"></div>
+        <form id="chat-form" class="chat-form">
+          <input
+            id="chat-input"
+            type="text"
+            maxlength="4096"
+            placeholder="שאל/י על מיילים, יומן או משימות..."
+            autocomplete="off"
+          />
+          <button id="chat-send-btn" class="btn primary" type="submit">שלח</button>
+        </form>
+      </section>
 
-      <div class="divider"></div>
+      <section id="settings-card" class="card hidden">
+        <div class="identity-box">
+          <div>
+            <span class="label">מחובר/ת בתור:</span>
+            <strong id="user-name"></strong>
+            <span id="user-phone" class="muted"></span>
+          </div>
+          <div class="actions">
+            <button id="logout-btn" class="btn ghost" type="button">התנתק</button>
+            <button id="logout-all-btn" class="btn ghost" type="button">
+              נתק מכל המכשירים
+            </button>
+          </div>
+        </div>
 
-      <div class="oauth-section">
-        <h2>חשבון Google (גישה לקריאה בלבד)</h2>
-        <p id="oauth-status" class="muted"></p>
-        <div class="actions">
-          <a id="connect-google-btn" class="btn primary" href="/assistant/oauth/start">
-            חבר חשבון Google
-          </a>
-          <button id="disconnect-google-btn" class="btn danger hidden" type="button">
-            נתק חשבון Google
+        <div class="divider"></div>
+
+        <div class="oauth-section">
+          <h2>התראות דחיפה (Push)</h2>
+          <button id="enable-push-btn" class="btn ghost" type="button">
+            הפעל התראות במכשיר זה
           </button>
         </div>
-      </div>
 
-      <div class="divider"></div>
+        <div class="divider"></div>
 
-      <form id="preferences-form" class="prefs-form">
-        <h2>הרשאות כלים</h2>
+        <div class="oauth-section">
+          <h2>חשבון Google</h2>
+          <p id="oauth-status" class="muted"></p>
+          <div class="actions">
+            <a id="connect-google-btn" class="btn primary" href="/assistant/oauth/start">
+              חבר חשבון Google
+            </a>
+            <a id="reduce-google-btn" class="btn ghost hidden" href="/assistant/oauth/start?mode=reduce">
+              הפחת הרשאות Google
+            </a>
+            <button id="disconnect-google-btn" class="btn danger hidden" type="button">
+              נתק חשבון Google
+            </button>
+          </div>
+        </div>
 
-        <label class="toggle-row">
-          <span>
-            <strong>Gmail (קריאה בלבד)</strong>
-            <small class="muted">סיכום וחיפוש הודעות דואר</small>
-          </span>
-          <input id="toggle-gmail" type="checkbox" />
-        </label>
+        <div class="divider"></div>
 
-        <label class="toggle-row">
-          <span>
-            <strong>Google Calendar (קריאה בלבד)</strong>
-            <small class="muted">צפייה בלוח הזמנים האישי</small>
-          </span>
-          <input id="toggle-calendar" type="checkbox" />
-        </label>
+        <form id="preferences-form" class="prefs-form">
+          <h2>הרשאות כלים (מותר על ידך מול אושר ב-Google)</h2>
 
-        <label class="toggle-row">
-          <span>
-            <strong>Google Tasks (קריאה בלבד)</strong>
-            <small class="muted">צפייה במשימות האישיות</small>
-          </span>
-          <input id="toggle-tasks" type="checkbox" />
-        </label>
+          <div class="toggle-row">
+            <span>
+              <strong>Gmail</strong>
+              <small id="granted-gmail" class="muted"></small>
+            </span>
+            <select id="level-gmail" class="level-select">
+              <option value="off">כבוי</option>
+              <option value="read">קריאה בלבד</option>
+            </select>
+          </div>
 
-        <label class="toggle-row">
-          <span>
-            <strong>מרחב משפחתי משותף</strong>
-            <small class="muted">גישה לרשימות ואירועים משותפים של המשפחה בלבד</small>
-          </span>
-          <input id="toggle-family" type="checkbox" />
-        </label>
+          <div class="toggle-row">
+            <span>
+              <strong>Google Calendar</strong>
+              <small id="granted-calendar" class="muted"></small>
+              <a id="upgrade-cal-link" class="upgrade-link hidden" href="/assistant/oauth/start?upgrade=calendar_act">
+                אשר כתיבה ליומן ב-Google
+              </a>
+            </span>
+            <select id="level-calendar" class="level-select">
+              <option value="off">כבוי</option>
+              <option value="read">קריאה בלבד</option>
+              <option value="act">קריאה + יצירה/עדכון (באישור)</option>
+            </select>
+          </div>
 
-        <button id="save-prefs-btn" class="btn primary" type="submit">
-          שמור הגדרות
-        </button>
-      </form>
+          <div class="toggle-row">
+            <span>
+              <strong>Google Tasks</strong>
+              <small id="granted-tasks" class="muted"></small>
+              <a id="upgrade-tasks-link" class="upgrade-link hidden" href="/assistant/oauth/start?upgrade=tasks_act">
+                אשר כתיבה למשימות ב-Google
+              </a>
+            </span>
+            <select id="level-tasks" class="level-select">
+              <option value="off">כבוי</option>
+              <option value="read">קריאה בלבד</option>
+              <option value="act">קריאה + יצירה/סיום (באישור)</option>
+            </select>
+          </div>
+
+          <label class="toggle-row">
+            <span>
+              <strong>מרחב משפחתי משותף</strong>
+              <small class="muted">רשימות וזמינות משותפת (ברירת מחדל כבוי)</small>
+            </span>
+            <input id="toggle-family" type="checkbox" />
+          </label>
+
+          <button id="save-prefs-btn" class="btn primary" type="submit">
+            שמור הגדרות
+          </button>
+          <div id="prefs-feedback" class="prefs-feedback" role="status"></div>
+        </form>
+      </section>
     </section>
   </main>
 
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=10" defer></script>
 </body>
 </html>

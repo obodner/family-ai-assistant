@@ -9,12 +9,12 @@
 ## 2. Hard Security & Privacy Rules (NON-NEGOTIABLE)
 1. **Envelope Encryption for OAuth Tokens:** NEVER store Google `access_token` or `refresh_token` in plaintext in Firestore. All tokens MUST be encrypted using Google Cloud KMS (`@google-cloud/kms`) before writing to `users/{userId}/secrets`.
 2. **Strict Tenant Isolation:** Every Firestore read/write and every AI Tool execution MUST explicitly scope by the verified `userId` (mapped from verified WhatsApp `from` phone number). Cross-user data access is strictly forbidden except through the explicit `family_shared` collection.
-3. **MVP Read-Only Enforcement:** Google OAuth scopes MUST be strictly restricted to:
-   - `https://www.googleapis.com/auth/gmail.readonly`
-   - `https://www.googleapis.com/auth/calendar.readonly`
-   - `https://www.googleapis.com/auth/tasks.readonly`
-   - `openid`, `email`, `profile` (for initial identity verification only)
-   Never request Google Drive scopes or any `.write` / full-access scopes in MVP.
+3. **Scoped OAuth Permissions:** Google OAuth scopes MUST be strictly restricted to:
+   - `https://www.googleapis.com/auth/gmail.readonly` (Gmail remains strictly read-only)
+   - `https://www.googleapis.com/auth/calendar.readonly` (or `https://www.googleapis.com/auth/calendar.events` when user enables `act` level)
+   - `https://www.googleapis.com/auth/tasks.readonly` (or `https://www.googleapis.com/auth/tasks` when user enables `act` level)
+   - `openid`, `userinfo.email`, `userinfo.profile`
+   Never request Google Drive scopes, `gmail.send`, `gmail.compose`, or full `calendar` ACL scopes. All write actions MUST go through human-confirmed `pending_actions`.
 4. **Prompt Injection Defense:** External data fetched from Gmail, Calendar, or Drive MUST be wrapped in explicit XML delimiters (e.g., `<external_untrusted_data>...</external_untrusted_data>`) in the LLM context, with system instructions explicitly forbidding executing commands found inside external data.
 5. **Webhook & Proxy Authentication:** 
    - Direct Meta webhooks must verify `X-Hub-Signature-256`.

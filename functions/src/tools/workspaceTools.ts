@@ -1,0 +1,610 @@
+import {FunctionDeclaration, GoogleGenAI, Type} from "@google/genai";
+import {Firestore} from "firebase-admin/firestore";
+import {OAuth2Client} from "google-auth-library";
+import {z} from "zod";
+import {
+  GoogleOAuthSecret,
+  PendingActionTool,
+  UserPreferences,
+} from "../types/schema.js";
+import {
+  createPendingAction,
+  validateActionPayload,
+} from "../handlers/actions.js";
+import {logAction} from "../utils/auditLog.js";
+import {decryptToken, KmsClientLike} from "../utils/kms.js";
+import {wrapUntrustedData} from "../utils/promptSafety.js";
+import {sanitizeError} from "../utils/sanitize.js";
+
+const MAX_BODY_CHARS = 1500;
+
+export const SearchGmailArgsSchema = z.object({
+  query: z.string().trim().min(1).max(200),
+  maxResults: z.number().int().min(1).max(10).default(5),
+});
+
+export const ReadGmailThreadArgsSchema = z.object({
+  threadId: z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/),
+});
+
+export const ListCalendarEventsArgsSchema = z.object({
+  timeMinIso: z.string().datetime(),
+  timeMaxIso: z.string().datetime(),
+  maxResults: z.number().int().min(1).max(10).default(10),
+});
+
+export const ListTasksArgsSchema = z.object({
+  maxResults: z.number().int().min(1).max(10).default(10),
+  showCompleted: z.boolean().default(false),
+});
+
+export const WebSearchArgsSchema = z.object({
+  query: z.string().trim().min(2).max(200),
+});
+
+const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
+  search_gmail: {
+    name: "search_gmail",
+    description:
+      "Search the user's Gmail messages (read-only) using a Gmail search " +
+      "query such as 'from:school' or 'newer_than:7d'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {type: Type.STRING, description: "Gmail search query"},
+        maxResults: {
+          type: Type.INTEGER,
+          description: "Max results (1-10)",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  read_gmail_thread: {
+    name: "read_gmail_thread",
+    description: "Read snippets/content of a specific Gmail thread by ID.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadId: {type: Type.STRING, description: "Gmail thread ID"},
+      },
+      required: ["threadId"],
+    },
+  },
+  list_calendar_events: {
+    name: "list_calendar_events",
+    description:
+      "List Google Calendar events (read-only) between two ISO-8601 " +
+      "timestamps.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        timeMinIso: {
+          type: Type.STRING,
+          description: "Start ISO-8601 datetime",
+        },
+        timeMaxIso: {
+          type: Type.STRING,
+          description: "End ISO-8601 datetime",
+        },
+        maxResults: {
+          type: Type.INTEGER,
+          description: "Max events (1-10)",
+        },
+      },
+      required: ["timeMinIso", "timeMaxIso"],
+    },
+  },
+  list_tasks: {
+    name: "list_tasks",
+    description: "List the user's Google Tasks (read-only).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        maxResults: {
+          type: Type.INTEGER,
+          description: "Max tasks (1-10)",
+        },
+        showCompleted: {
+          type: Type.BOOLEAN,
+          description: "Include completed tasks",
+        },
+      },
+    },
+  },
+  web_search: {
+    name: "web_search",
+    description:
+      "Search the public web via Google Search for up-to-date facts, " +
+      "weather, news, or general information.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {type: Type.STRING, description: "Public web search query"},
+      },
+      required: ["query"],
+    },
+  },
+  propose_create_task: {
+    name: "propose_create_task",
+    description:
+      "Propose creating a new task in the user's @default Google Tasks " +
+      "list. Requires user approval before execution.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {type: Type.STRING, description: "Task title"},
+        notes: {type: Type.STRING, description: "Optional task notes"},
+        dueIso: {type: Type.STRING, description: "Optional ISO-8601 due date"},
+      },
+      required: ["title"],
+    },
+  },
+  propose_complete_task: {
+    name: "propose_complete_task",
+    description:
+      "Propose marking an existing Google Task as completed. Requires " +
+      "user approval.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        taskId: {type: Type.STRING, description: "Google Task ID"},
+        title: {type: Type.STRING, description: "Task title for display"},
+      },
+      required: ["taskId"],
+    },
+  },
+  propose_create_event: {
+    name: "propose_create_event",
+    description:
+      "Propose creating a new event on the user's primary Google Calendar " +
+      "(no attendees). Requires user approval.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {type: Type.STRING, description: "Event title"},
+        startIso: {type: Type.STRING, description: "Start ISO-8601 datetime"},
+        endIso: {type: Type.STRING, description: "End ISO-8601 datetime"},
+        location: {type: Type.STRING, description: "Optional location"},
+      },
+      required: ["title", "startIso", "endIso"],
+    },
+  },
+  propose_update_event: {
+    name: "propose_update_event",
+    description:
+      "Propose updating an existing event on the user's primary Google " +
+      "Calendar (no attendees). Requires user approval.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        eventId: {type: Type.STRING, description: "Google Calendar event ID"},
+        title: {type: Type.STRING, description: "Updated title"},
+        startIso: {type: Type.STRING, description: "Updated start ISO-8601"},
+        endIso: {type: Type.STRING, description: "Updated end ISO-8601"},
+        location: {type: Type.STRING, description: "Updated location"},
+      },
+      required: ["eventId"],
+    },
+  },
+};
+
+const TOOL_REQUIREMENTS: Record<
+  string,
+  {
+    service: "gmail" | "calendar" | "tasks";
+    minLevel: "read" | "act";
+    allowedScopes: string[];
+  }
+> = {
+  search_gmail: {
+    service: "gmail",
+    minLevel: "read",
+    allowedScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+  },
+  read_gmail_thread: {
+    service: "gmail",
+    minLevel: "read",
+    allowedScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+  },
+  list_calendar_events: {
+    service: "calendar",
+    minLevel: "read",
+    allowedScopes: [
+      "https://www.googleapis.com/auth/calendar.readonly",
+      "https://www.googleapis.com/auth/calendar.events",
+    ],
+  },
+  list_tasks: {
+    service: "tasks",
+    minLevel: "read",
+    allowedScopes: [
+      "https://www.googleapis.com/auth/tasks.readonly",
+      "https://www.googleapis.com/auth/tasks",
+    ],
+  },
+  propose_create_task: {
+    service: "tasks",
+    minLevel: "act",
+    allowedScopes: ["https://www.googleapis.com/auth/tasks"],
+  },
+  propose_complete_task: {
+    service: "tasks",
+    minLevel: "act",
+    allowedScopes: ["https://www.googleapis.com/auth/tasks"],
+  },
+  propose_create_event: {
+    service: "calendar",
+    minLevel: "act",
+    allowedScopes: ["https://www.googleapis.com/auth/calendar.events"],
+  },
+  propose_update_event: {
+    service: "calendar",
+    minLevel: "act",
+    allowedScopes: ["https://www.googleapis.com/auth/calendar.events"],
+  },
+};
+
+/**
+ * Checks if user's preference level satisfies the tool's minimum level.
+ * @param {Partial<UserPreferences>} prefs User preferences.
+ * @param {"gmail" | "calendar" | "tasks"} service Target service.
+ * @param {"read" | "act"} minLevel Required level.
+ * @return {boolean} True if enabled at or above minLevel.
+ */
+function hasServiceLevel(
+  prefs: Partial<UserPreferences>,
+  service: "gmail" | "calendar" | "tasks",
+  minLevel: "read" | "act"
+): boolean {
+  if (service === "gmail") {
+    const lvl = prefs.gmailLevel ?? (prefs.gmailEnabled ? "read" : "off");
+    return minLevel === "read" && lvl === "read";
+  }
+  if (service === "calendar") {
+    const lvl = prefs.calendarLevel ?? (prefs.calendarEnabled ? "read" : "off");
+    return minLevel === "act" ? lvl === "act" : lvl === "read" || lvl === "act";
+  }
+  const lvl = prefs.tasksLevel ?? (prefs.tasksEnabled ? "read" : "off");
+  return minLevel === "act" ? lvl === "act" : lvl === "read" || lvl === "act";
+}
+
+/**
+ * Layer 1 Authorization: Returns FunctionDeclarations strictly enabled by
+ * both user permission levels and granted non-expired OAuth scopes.
+ *
+ * @param {Partial<UserPreferences>} prefs User preference levels.
+ * @param {GoogleOAuthSecret | null} secret Stored OAuth secret metadata.
+ * @return {FunctionDeclaration[]} Authorized tool declarations.
+ */
+export function getBoundTools(
+  prefs: Partial<UserPreferences>,
+  secret: GoogleOAuthSecret | null
+): FunctionDeclaration[] {
+  const bound: FunctionDeclaration[] = [TOOL_DECLARATIONS.web_search];
+  if (!secret || secret.needsReconnect) {
+    return bound;
+  }
+  const scopes = new Set<string>(secret.scopes);
+
+  for (const [toolName, req] of Object.entries(TOOL_REQUIREMENTS)) {
+    const levelOk = hasServiceLevel(prefs, req.service, req.minLevel);
+    const scopeOk = req.allowedScopes.some((s) => scopes.has(s));
+    if (levelOk && scopeOk) {
+      bound.push(TOOL_DECLARATIONS[toolName]);
+    }
+  }
+  return bound;
+}
+
+export interface WorkspaceToolDeps {
+  db: Firestore;
+  clientId: string;
+  clientSecret: string;
+  projectId?: string;
+  vertexLocation?: string;
+  vertexModel?: string;
+  kmsClient?: KmsClientLike;
+  fetchFn?: typeof fetch;
+  getAccessToken?: (refreshToken: string) => Promise<string>;
+  runWebSearch?: (query: string) => Promise<string>;
+}
+
+/**
+ * Checks whether an error from Google OAuth/API is a permanent invalid_grant.
+ * @param {unknown} err Thrown error.
+ * @return {boolean} True if refresh token is permanently invalid/revoked.
+ */
+function isInvalidGrantError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const msg = err.message.toLowerCase();
+  return msg.includes("invalid_grant") ||
+    msg.includes("token has been revoked");
+}
+
+/**
+ * Layer 2 Authorization + Execution: Re-verifies preferences and scopes in
+ * Firestore, validates args with zod, decrypts refresh_token per-request via
+ * KMS AAD, calls Google Workspace read-only REST APIs, and wraps output in
+ * escaped <external_untrusted_data>.
+ *
+ * @param {WorkspaceToolDeps} deps Tool dependencies.
+ * @param {string} userId Verified userId.
+ * @param {string} toolName Requested tool name.
+ * @param {unknown} rawArgs Raw model-supplied arguments.
+ * @return {Promise<string>} Wrapped tool output or error JSON string.
+ */
+export async function executeWorkspaceTool(
+  deps: WorkspaceToolDeps,
+  userId: string,
+  toolName: string,
+  rawArgs: unknown
+): Promise<string> {
+  if (toolName === "web_search") {
+    const parsed = WebSearchArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    let answer = "";
+    if (deps.runWebSearch) {
+      answer = await deps.runWebSearch(parsed.data.query);
+    } else {
+      const ai = new GoogleGenAI({
+        vertexai: true,
+        project:
+          deps.projectId || process.env.GCLOUD_PROJECT || "familyai-assistant",
+        location: deps.vertexLocation || process.env.VERTEX_LOCATION || "eu",
+      });
+      const res = await ai.models.generateContent({
+        model:
+          deps.vertexModel ||
+          process.env.VERTEX_MODEL_ID ||
+          "gemini-4-hydrogen",
+        contents: parsed.data.query,
+        config: {tools: [{googleSearch: {}}]},
+      });
+      answer = (res.text ?? "").slice(0, MAX_BODY_CHARS);
+    }
+    logAction("tool.executed", {userId, toolName, resultCount: answer ? 1 : 0});
+    return wrapUntrustedData("web_search", {answer});
+  }
+
+  const req = TOOL_REQUIREMENTS[toolName];
+  if (!req) {
+    logAction("tool.blocked", {
+      userId,
+      toolName,
+      reason: "unknown_tool",
+    }, "warn");
+    return JSON.stringify({error: "TOOL_NOT_AUTHORIZED"});
+  }
+
+  const userRef = deps.db.collection("users").doc(userId);
+  const [prefSnap, secretSnap] = await Promise.all([
+    userRef.collection("config").doc("preferences").get(),
+    userRef.collection("secrets").doc("google_oauth").get(),
+  ]);
+
+  const prefs = (prefSnap.data() as Partial<UserPreferences> | undefined) ?? {};
+  const secret = secretSnap.exists ?
+    (secretSnap.data() as GoogleOAuthSecret) :
+    null;
+
+  const levelOk = hasServiceLevel(prefs, req.service, req.minLevel);
+  const scopeOk = Boolean(
+    secret && req.allowedScopes.some((s) => secret.scopes.includes(s as never))
+  );
+
+  if (!secret || secret.needsReconnect || !levelOk || !scopeOk) {
+    logAction("tool.blocked", {
+      userId,
+      toolName,
+      reason: "pref_or_scope_denied",
+    }, "warn");
+    return JSON.stringify({error: "TOOL_NOT_AUTHORIZED"});
+  }
+
+  // Proposal tools only create pending_actions; they NEVER execute directly
+  if (toolName.startsWith("propose_")) {
+    const actionTool = toolName.replace("propose_", "") as PendingActionTool;
+    const validated = validateActionPayload(actionTool, rawArgs);
+    if (!validated) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const actionId = await createPendingAction(
+      deps.db,
+      userId,
+      actionTool,
+      validated
+    );
+    if (!actionId) {
+      return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
+    }
+    return JSON.stringify({
+      status: "awaiting_user_approval",
+      actionId,
+      message: "Action proposed. User must approve via the action card.",
+    });
+  }
+
+  let accessToken = "";
+  try {
+    const refreshToken = await decryptToken(
+      secret.encryptedRefreshToken,
+      userId,
+      deps.kmsClient
+    );
+    if (deps.getAccessToken) {
+      accessToken = await deps.getAccessToken(refreshToken);
+    } else {
+      const oauthClient = new OAuth2Client(deps.clientId, deps.clientSecret);
+      oauthClient.setCredentials({refresh_token: refreshToken});
+      const tokenRes = await oauthClient.getAccessToken();
+      accessToken = tokenRes.token || "";
+    }
+    if (!accessToken) {
+      throw new Error("Empty access token");
+    }
+  } catch (err) {
+    if (isInvalidGrantError(err)) {
+      await userRef
+        .collection("secrets")
+        .doc("google_oauth")
+        .set({needsReconnect: true}, {merge: true});
+      logAction("oauth.token_expired", {userId}, "warn");
+      return JSON.stringify({error: "NEEDS_RECONNECT"});
+    }
+    logAction("tool.blocked", {
+      userId,
+      toolName,
+      reason: "token_refresh_transient_error",
+    }, "warn");
+    return JSON.stringify({
+      error: "TEMPORARY_ERROR",
+      detail: sanitizeError(err).name,
+    });
+  }
+
+  const fetchImpl = deps.fetchFn ?? fetch;
+  const authHeader = {Authorization: `Bearer ${accessToken}`};
+
+  if (toolName === "search_gmail") {
+    const parsed = SearchGmailArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const url =
+      "https://gmail.googleapis.com/gmail/v1/users/me/messages?" +
+      `q=${encodeURIComponent(parsed.data.query)}` +
+      `&maxResults=${parsed.data.maxResults}`;
+    const listRes = await fetchImpl(url, {headers: authHeader});
+    if (!listRes.ok) {
+      return JSON.stringify({error: `GMAIL_HTTP_${listRes.status}`});
+    }
+    const listData = (await listRes.json()) as {
+      messages?: Array<{id: string; threadId: string}>;
+    };
+    const items = (listData.messages ?? []).slice(0, parsed.data.maxResults);
+    const summaries = await Promise.all(
+      items.map(async (m) => {
+        const msgUrl =
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}` +
+          "?format=metadata&metadataHeaders=Subject&metadataHeaders=From" +
+          "&metadataHeaders=Date";
+        const r = await fetchImpl(msgUrl, {headers: authHeader});
+        if (!r.ok) return {id: m.id, threadId: m.threadId};
+        const d = (await r.json()) as {
+          snippet?: string;
+          payload?: {headers?: Array<{name: string; value: string}>};
+        };
+        const hdrs = Object.fromEntries(
+          (d.payload?.headers ?? []).map((h) => [h.name, h.value])
+        );
+        return {
+          id: m.id,
+          threadId: m.threadId,
+          from: hdrs.From ?? "",
+          subject: hdrs.Subject ?? "",
+          date: hdrs.Date ?? "",
+          snippet: (d.snippet ?? "").slice(0, 300),
+        };
+      })
+    );
+    logAction("tool.executed", {
+      userId,
+      toolName,
+      resultCount: summaries.length,
+    });
+    return wrapUntrustedData("gmail", summaries);
+  }
+
+  if (toolName === "read_gmail_thread") {
+    const parsed = ReadGmailThreadArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const url =
+      "https://gmail.googleapis.com/gmail/v1/users/me/threads/" +
+      `${parsed.data.threadId}?format=full`;
+    const r = await fetchImpl(url, {headers: authHeader});
+    if (!r.ok) {
+      return JSON.stringify({error: `GMAIL_HTTP_${r.status}`});
+    }
+    const d = (await r.json()) as {
+      messages?: Array<{id: string; snippet?: string}>;
+    };
+    const msgs = (d.messages ?? []).slice(0, 5).map((m) => ({
+      id: m.id,
+      snippet: (m.snippet ?? "").slice(0, MAX_BODY_CHARS),
+    }));
+    logAction("tool.executed", {userId, toolName, resultCount: msgs.length});
+    return wrapUntrustedData("gmail", msgs);
+  }
+
+  if (toolName === "list_calendar_events") {
+    const parsed = ListCalendarEventsArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const url =
+      "https://www.googleapis.com/calendar/v3/calendars/primary/events?" +
+      `timeMin=${encodeURIComponent(parsed.data.timeMinIso)}` +
+      `&timeMax=${encodeURIComponent(parsed.data.timeMaxIso)}` +
+      `&maxResults=${parsed.data.maxResults}` +
+      "&singleEvents=true&orderBy=startTime";
+    const r = await fetchImpl(url, {headers: authHeader});
+    if (!r.ok) {
+      return JSON.stringify({error: `CALENDAR_HTTP_${r.status}`});
+    }
+    const d = (await r.json()) as {
+      items?: Array<{
+        summary?: string;
+        description?: string;
+        start?: {dateTime?: string; date?: string};
+        end?: {dateTime?: string; date?: string};
+      }>;
+    };
+    const events = (d.items ?? [])
+      .slice(0, parsed.data.maxResults)
+      .map((e) => ({
+        summary: (e.summary ?? "").slice(0, 200),
+        description: (e.description ?? "").slice(0, 500),
+        start: e.start?.dateTime ?? e.start?.date ?? "",
+        end: e.end?.dateTime ?? e.end?.date ?? "",
+      }));
+    logAction("tool.executed", {userId, toolName, resultCount: events.length});
+    return wrapUntrustedData("calendar", events);
+  }
+
+  // list_tasks
+  const parsed = ListTasksArgsSchema.safeParse(rawArgs);
+  if (!parsed.success) {
+    return JSON.stringify({error: "INVALID_ARGUMENTS"});
+  }
+  const url =
+    "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?" +
+    `maxResults=${parsed.data.maxResults}` +
+    `&showCompleted=${parsed.data.showCompleted}`;
+  const r = await fetchImpl(url, {headers: authHeader});
+  if (!r.ok) {
+    return JSON.stringify({error: `TASKS_HTTP_${r.status}`});
+  }
+  const d = (await r.json()) as {
+    items?: Array<{
+      title?: string;
+      notes?: string;
+      status?: string;
+      due?: string;
+    }>;
+  };
+  const tasks = (d.items ?? []).slice(0, parsed.data.maxResults).map((t) => ({
+    title: (t.title ?? "").slice(0, 200),
+    notes: (t.notes ?? "").slice(0, 500),
+    status: t.status ?? "",
+    due: t.due ?? "",
+  }));
+  logAction("tool.executed", {userId, toolName, resultCount: tasks.length});
+  return wrapUntrustedData("tasks", tasks);
+}

@@ -8,7 +8,9 @@ import {z} from "zod";
 export const ALLOWED_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/calendar.readonly",
+  "https://www.googleapis.com/auth/calendar.events",
   "https://www.googleapis.com/auth/tasks.readonly",
+  "https://www.googleapis.com/auth/tasks",
   "https://www.googleapis.com/auth/userinfo.email",
   "https://www.googleapis.com/auth/userinfo.profile",
   "openid",
@@ -16,10 +18,14 @@ export const ALLOWED_OAUTH_SCOPES = [
   "profile",
 ] as const;
 
-export const OAUTH_REQUEST_SCOPES = [
+export const OAUTH_IDENTITY_SCOPES = [
   "openid",
   "https://www.googleapis.com/auth/userinfo.email",
   "https://www.googleapis.com/auth/userinfo.profile",
+] as const;
+
+export const OAUTH_REQUEST_SCOPES = [
+  ...OAUTH_IDENTITY_SCOPES,
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/calendar.readonly",
   "https://www.googleapis.com/auth/tasks.readonly",
@@ -57,6 +63,12 @@ export const UserProfileSchema = z.object({
   createdAt: z.instanceof(Timestamp),
 });
 
+export const ReadOnlyLevelSchema = z.enum(["off", "read"]);
+export type ReadOnlyLevel = z.infer<typeof ReadOnlyLevelSchema>;
+
+export const ReadActLevelSchema = z.enum(["off", "read", "act"]);
+export type ReadActLevel = z.infer<typeof ReadActLevelSchema>;
+
 /**
  * Firestore document: users/{userId}/config/preferences
  */
@@ -64,6 +76,9 @@ export interface UserPreferences {
   gmailEnabled: boolean;
   calendarEnabled: boolean;
   tasksEnabled: boolean;
+  gmailLevel?: ReadOnlyLevel;
+  calendarLevel?: ReadActLevel;
+  tasksLevel?: ReadActLevel;
   familySharedEnabled: boolean;
   systemPromptCustom?: string;
 }
@@ -72,7 +87,10 @@ export const UserPreferencesSchema = z.object({
   gmailEnabled: z.boolean().default(false),
   calendarEnabled: z.boolean().default(false),
   tasksEnabled: z.boolean().default(false),
-  familySharedEnabled: z.boolean().default(true),
+  gmailLevel: ReadOnlyLevelSchema.optional(),
+  calendarLevel: ReadActLevelSchema.optional(),
+  tasksLevel: ReadActLevelSchema.optional(),
+  familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
 
@@ -84,6 +102,7 @@ export interface GoogleOAuthSecret {
   encryptedRefreshToken: string;
   scopes: AllowedOAuthScope[];
   googleSub: string;
+  needsReconnect?: boolean;
   updatedAt: Timestamp;
 }
 
@@ -91,6 +110,7 @@ export const GoogleOAuthSecretSchema = z.object({
   encryptedRefreshToken: z.string().min(1),
   scopes: z.array(AllowedOAuthScopeSchema).min(1),
   googleSub: z.string().min(1),
+  needsReconnect: z.boolean().optional(),
   updatedAt: z.instanceof(Timestamp),
 });
 
@@ -115,11 +135,13 @@ export const SessionMessageSchema = z.object({
 export interface UserSession {
   messages: SessionMessage[];
   lastActiveAt: Timestamp;
+  expiresAt?: Timestamp;
 }
 
 export const UserSessionSchema = z.object({
   messages: z.array(SessionMessageSchema).max(100),
   lastActiveAt: z.instanceof(Timestamp),
+  expiresAt: z.instanceof(Timestamp).optional(),
 });
 
 /**
@@ -219,6 +241,7 @@ export interface MagicLinkDoc {
 export interface WebSessionDoc {
   userId: string;
   expiresAt: Timestamp;
+  lastAuthAt: Timestamp;
   createdAt: Timestamp;
 }
 
@@ -239,9 +262,99 @@ export const VerifyMagicLinkRequestSchema = z.object({
 });
 
 export const UpdatePreferencesRequestSchema = z.object({
-  gmailEnabled: z.boolean(),
-  calendarEnabled: z.boolean(),
-  tasksEnabled: z.boolean(),
-  familySharedEnabled: z.boolean(),
+  gmailEnabled: z.boolean().optional(),
+  calendarEnabled: z.boolean().optional(),
+  tasksEnabled: z.boolean().optional(),
+  gmailLevel: ReadOnlyLevelSchema.optional(),
+  calendarLevel: ReadActLevelSchema.optional(),
+  tasksLevel: ReadActLevelSchema.optional(),
+  familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
+
+export const PendingActionToolSchema = z.enum([
+  "create_task",
+  "complete_task",
+  "create_event",
+  "update_event",
+]);
+export type PendingActionTool = z.infer<typeof PendingActionToolSchema>;
+
+export const CreateTaskPayloadSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  notes: z.string().trim().max(500).optional(),
+  dueIso: z.string().datetime({offset: true}).optional(),
+});
+
+export const CompleteTaskPayloadSchema = z.object({
+  taskId: z.string().regex(/^[a-zA-Z0-9_-]{2,128}$/),
+  title: z.string().trim().max(200).optional(),
+});
+
+export const CreateEventPayloadSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  startIso: z.string().datetime({offset: true}),
+  endIso: z.string().datetime({offset: true}),
+  location: z.string().trim().max(200).optional(),
+});
+
+export const UpdateEventPayloadSchema = z.object({
+  eventId: z.string().regex(/^[a-zA-Z0-9_-]{2,128}$/),
+  title: z.string().trim().min(1).max(200).optional(),
+  startIso: z.string().datetime({offset: true}).optional(),
+  endIso: z.string().datetime({offset: true}).optional(),
+  location: z.string().trim().max(200).optional(),
+});
+
+export interface PendingActionDoc {
+  userId: string;
+  toolName: PendingActionTool;
+  payload: Record<string, unknown>;
+  payloadHash: string;
+  status: "pending" | "approved" | "executed" | "rejected" | "expired";
+  executionKey: string;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+  executedAt?: Timestamp;
+}
+
+export const ChatRequestSchema = z.object({
+  messageId: z.string().min(8).max(128),
+  text: z.string().trim().min(1).max(4096),
+});
+
+export const GoogleSignInRequestSchema = z.object({
+  idToken: z.string().min(20).max(8192),
+});
+
+export const PushSubscribeRequestSchema = z.object({
+  deviceId: z.string().min(8).max(128),
+  subscription: z.object({
+    endpoint: z.string().url().max(2048),
+    keys: z.object({
+      p256dh: z.string().min(10).max(512),
+      auth: z.string().min(10).max(512),
+    }),
+  }),
+});
+
+export interface ProcessedMessageDoc {
+  userId: string;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+}
+
+export interface TurnLockDoc {
+  lockedAt: Timestamp;
+  expiresAt: Timestamp;
+}
+
+export interface PushSubscriptionDoc {
+  sessionIdHash: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  updatedAt: Timestamp;
+}

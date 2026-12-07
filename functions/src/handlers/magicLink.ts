@@ -4,6 +4,7 @@ import * as logger from "firebase-functions/logger";
 import {Request} from "firebase-functions/v2/https";
 import {Response} from "express";
 import {
+  GoogleSignInRequestSchema,
   MagicLinkDoc,
   VerifyMagicLinkRequestSchema,
   WebSessionDoc,
@@ -12,13 +13,16 @@ import {logAction} from "../utils/auditLog.js";
 import {sanitizeError} from "../utils/sanitize.js";
 
 const MAGIC_LINK_TTL_MS = 10 * 60 * 1000;
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_ROLLING_WINDOW_MS = 15 * 24 * 60 * 60 * 1000;
+const STEP_UP_AUTH_WINDOW_MS = 10 * 60 * 1000;
 const RATE_LIMIT_MAX_LINKS = 3;
 const DEFAULT_PORTAL_ORIGIN = "https://assistant.mytiktak.com";
 
 export interface SessionContext {
   userId: string;
   sessionIdHash: string;
+  lastAuthAtMs: number;
 }
 
 export interface MagicLinkDeps {
@@ -196,7 +200,30 @@ export async function resolveSession(
     return null;
   }
 
-  return {userId: data.userId, sessionIdHash};
+  // Rolling 30-day session extension when less than 15 days remain
+  if (data.expiresAt.toMillis() - nowMs < SESSION_ROLLING_WINDOW_MS) {
+    await deps.db
+      .collection("web_sessions")
+      .doc(sessionIdHash)
+      .update({expiresAt: Timestamp.fromMillis(nowMs + SESSION_TTL_MS)});
+  }
+
+  const lastAuthAtMs = data.lastAuthAt ?
+    data.lastAuthAt.toMillis() :
+    (data.createdAt ? data.createdAt.toMillis() : 0);
+
+  return {userId: data.userId, sessionIdHash, lastAuthAtMs};
+}
+
+/**
+ * Checks whether the session has a recent authentication within 10 minutes
+ * (step-up re-auth requirement for sensitive operations).
+ * @param {SessionContext} session Resolved session context.
+ * @param {number} nowMs Current epoch milliseconds.
+ * @return {boolean} True if authenticated within the step-up window.
+ */
+export function isRecentAuth(session: SessionContext, nowMs: number): boolean {
+  return nowMs - session.lastAuthAtMs <= STEP_UP_AUTH_WINDOW_MS;
 }
 
 /**
@@ -267,6 +294,7 @@ export async function handleVerifyMagicLink(
   const sessionDoc: WebSessionDoc = {
     userId: resolvedUserId,
     expiresAt: Timestamp.fromMillis(nowMs + SESSION_TTL_MS),
+    lastAuthAt: Timestamp.fromMillis(nowMs),
     createdAt: Timestamp.fromMillis(nowMs),
   };
 
@@ -275,7 +303,7 @@ export async function handleVerifyMagicLink(
   res.setHeader(
     "Set-Cookie",
     `__session=${rawSessionId}; HttpOnly; Secure; SameSite=Lax; ` +
-      "Path=/; Max-Age=86400"
+      "Path=/; Max-Age=2592000"
   );
   logAction("auth.magic_link.verified", {userId: resolvedUserId});
   res.status(200).json({status: "authenticated"});
@@ -311,6 +339,19 @@ export async function handleLogout(
       .collection("web_sessions")
       .doc(session.sessionIdHash)
       .delete();
+    const subsSnap = await deps.db
+      .collection("users")
+      .doc(session.userId)
+      .collection("push_subscriptions")
+      .where("sessionIdHash", "==", session.sessionIdHash)
+      .get();
+    if (!subsSnap.empty) {
+      const batch = deps.db.batch();
+      for (const docSnap of subsSnap.docs) {
+        batch.delete(docSnap.ref);
+      }
+      await batch.commit();
+    }
     logAction("auth.logout", {userId: session.userId});
   }
 
@@ -319,4 +360,164 @@ export async function handleLogout(
     "__session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
   );
   res.status(200).json({status: "logged_out"});
+}
+
+/**
+ * POST /assistant/auth/logout-all
+ * Revokes all web_sessions and push_subscriptions for the authenticated user.
+ * Requires recent authentication (step-up within 10 minutes).
+ *
+ * @param {Request} req HTTP request.
+ * @param {Response} res HTTP response.
+ * @param {MagicLinkDeps} deps Dependencies.
+ * @return {Promise<void>}
+ */
+export async function handleLogoutAll(
+  req: Request,
+  res: Response,
+  deps: MagicLinkDeps
+): Promise<void> {
+  if (req.method !== "POST") {
+    res.status(405).json({error: "Method Not Allowed"});
+    return;
+  }
+
+  if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
+    res.status(403).json({error: "Forbidden"});
+    return;
+  }
+
+  const session = await resolveSession(req, deps);
+  if (!session) {
+    res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  if (!isRecentAuth(session, nowMs)) {
+    logAction("auth.step_up_required", {
+      userId: session.userId,
+      statusCode: 403,
+    }, "warn");
+    res.status(403).json({error: "Recent authentication required"});
+    return;
+  }
+
+  const [sessionsSnap, subsSnap] = await Promise.all([
+    deps.db
+      .collection("web_sessions")
+      .where("userId", "==", session.userId)
+      .get(),
+    deps.db
+      .collection("users")
+      .doc(session.userId)
+      .collection("push_subscriptions")
+      .get(),
+  ]);
+
+  const batch = deps.db.batch();
+  for (const docSnap of sessionsSnap.docs) {
+    batch.delete(docSnap.ref);
+  }
+  for (const docSnap of subsSnap.docs) {
+    batch.delete(docSnap.ref);
+  }
+  await batch.commit();
+
+  logAction("auth.logout_all", {userId: session.userId});
+  res.setHeader(
+    "Set-Cookie",
+    "__session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+  );
+  res.status(200).json({status: "logged_out_all"});
+}
+
+export interface GoogleSignInDeps extends MagicLinkDeps {
+  verifyGoogleIdToken: (
+    idToken: string
+  ) => Promise<{email?: string; emailVerified?: boolean; sub?: string} | null>;
+}
+
+/**
+ * POST /assistant/auth/google
+ * In-PWA Google Sign-In for pre-approved family emails (expectedEmail).
+ * Mints a 30-day rolling __session cookie with fresh lastAuthAt.
+ *
+ * @param {Request} req HTTP request.
+ * @param {Response} res HTTP response.
+ * @param {GoogleSignInDeps} deps Dependencies.
+ * @return {Promise<void>}
+ */
+export async function handleGoogleSignIn(
+  req: Request,
+  res: Response,
+  deps: GoogleSignInDeps
+): Promise<void> {
+  if (req.method !== "POST") {
+    res.status(405).json({error: "Method Not Allowed"});
+    return;
+  }
+
+  if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
+    res.status(403).json({error: "Forbidden"});
+    return;
+  }
+
+  const parsed = GoogleSignInRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({error: "Bad Request"});
+    return;
+  }
+
+  let payload: {
+    email?: string;
+    emailVerified?: boolean;
+    sub?: string;
+  } | null = null;
+  try {
+    payload = await deps.verifyGoogleIdToken(parsed.data.idToken);
+  } catch (err) {
+    logger.warn("Google Sign-In idToken check failed", sanitizeError(err));
+    res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+
+  if (!payload?.email || !payload.emailVerified) {
+    res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+
+  const normalizedEmail = payload.email.toLowerCase();
+  const usersSnap = await deps.db
+    .collection("users")
+    .where("expectedEmail", "==", normalizedEmail)
+    .limit(1)
+    .get();
+
+  if (usersSnap.empty) {
+    res.status(403).json({error: "Email not pre-approved"});
+    return;
+  }
+
+  const userId = usersSnap.docs[0].id;
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  const rawSessionId = crypto.randomBytes(32).toString("base64url");
+  const sessionIdHash = sha256Hex(rawSessionId);
+
+  const sessionDoc: WebSessionDoc = {
+    userId,
+    expiresAt: Timestamp.fromMillis(nowMs + SESSION_TTL_MS),
+    lastAuthAt: Timestamp.fromMillis(nowMs),
+    createdAt: Timestamp.fromMillis(nowMs),
+  };
+
+  await deps.db.collection("web_sessions").doc(sessionIdHash).set(sessionDoc);
+
+  logAction("auth.google_signin", {userId});
+  res.setHeader(
+    "Set-Cookie",
+    `__session=${rawSessionId}; HttpOnly; Secure; SameSite=Lax; ` +
+      "Path=/; Max-Age=2592000"
+  );
+  res.status(200).json({status: "authenticated"});
 }
