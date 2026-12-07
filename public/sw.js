@@ -1,6 +1,6 @@
 self.addEventListener("push", (event) => {
   let payload = {
-    title: "העוזר המשפחתי",
+    title: "העוזר האישי",
     body: "יש לך תשובה חדשה",
   };
   if (event.data) {
@@ -13,12 +13,23 @@ self.addEventListener("push", (event) => {
       // Ignore malformed push payload
     }
   }
+
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: "/logo.png",
-      badge: "/logo.png",
-    })
+    self.clients
+      .matchAll({type: "window", includeUncontrolled: true})
+      .then((clients) => {
+        const isForeground = clients.some(
+          (c) => c.visibilityState === "visible" || c.focused === true
+        );
+        if (isForeground) {
+          return undefined;
+        }
+        return self.registration.showNotification(payload.title, {
+          body: payload.body,
+          icon: "/logo.png",
+          badge: "/logo.png",
+        });
+      })
   );
 });
 

@@ -9,7 +9,7 @@
   <link rel="icon" href="/logo.png" type="image/png" />
   <link rel="apple-touch-icon" href="/logo.png" />
   <title>העוזר האישי</title>
-  <link rel="stylesheet" href="/styles.css?v=5" />
+  <link rel="stylesheet" href="/styles.css?v=22" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -41,6 +41,7 @@
     <section id="app-shell" class="hidden">
       <nav class="tabs">
         <button id="tab-chat" class="tab active" type="button">צ׳אט</button>
+        <button id="tab-docs" class="tab" type="button">מסמכים</button>
         <button id="tab-settings" class="tab" type="button">הגדרות</button>
       </nav>
 
@@ -48,18 +49,63 @@
         <div class="chat-box-wrap">
           <div id="floating-date" class="floating-date"></div>
           <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+          <button id="scroll-bottom-btn" class="scroll-bottom-btn hidden" type="button" title="גלול לסוף">
+            ↓
+          </button>
         </div>
         <div id="pending-actions" class="pending-actions"></div>
+        <div id="voice-bar" class="voice-bar hidden">
+          <span id="voice-timer">00:00 / 02:00</span>
+          <button id="voice-cancel-btn" class="btn ghost" type="button">ביטול</button>
+        </div>
         <form id="chat-form" class="chat-form">
-          <input
+          <textarea
             id="chat-input"
-            type="text"
+            rows="1"
             maxlength="4096"
-            placeholder="שאל/י על מיילים, יומן או משימות..."
+            placeholder="שאל/י על מיילים, יומן, מחקר או משימות..."
             autocomplete="off"
-          />
+          ></textarea>
+          <button id="mic-btn" class="btn ghost" type="button" title="הקלטה קולית">
+            🎤
+          </button>
           <button id="chat-send-btn" class="btn primary" type="submit">שלח</button>
         </form>
+      </section>
+
+      <section id="docs-card" class="card hidden">
+        <div id="docs-list-view">
+          <h2>המסמכים שלי</h2>
+          <div id="docs-list" class="docs-list"></div>
+        </div>
+        <div id="doc-viewer" class="doc-viewer hidden">
+          <div class="doc-toolbar no-print">
+            <button id="doc-back-btn" class="btn ghost" type="button">חזרה</button>
+            <div class="actions">
+              <button id="doc-edit-btn" class="btn ghost" type="button">ערוך</button>
+              <button id="doc-print-btn" class="btn ghost" type="button">הדפס / PDF</button>
+              <button id="doc-copy-btn" class="btn ghost" type="button">העתק</button>
+              <button id="doc-dl-btn" class="btn ghost" type="button">הורד</button>
+              <button id="doc-del-btn" class="btn danger" type="button">מחק</button>
+            </div>
+          </div>
+          <div id="doc-printable" class="doc-printable">
+            <div class="doc-brand-header">
+              <img src="/logo.png" alt="TikTak" class="doc-logo" />
+            </div>
+            <h2 id="doc-view-title"></h2>
+            <div id="doc-view-body" class="doc-body"></div>
+            <div id="doc-view-sources" class="doc-sources"></div>
+          </div>
+          <div id="doc-editor" class="doc-editor hidden">
+            <input id="doc-edit-title" type="text" maxlength="150" />
+            <textarea id="doc-edit-content" rows="14"></textarea>
+            <div class="actions">
+              <button id="doc-save-btn" class="btn primary" type="button">שמור שינויים</button>
+              <button id="doc-cancel-edit-btn" class="btn ghost" type="button">ביטול</button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section id="settings-card" class="card hidden">
@@ -70,8 +116,8 @@
             <span id="user-phone" class="muted"></span>
           </div>
           <div class="actions">
-            <button id="logout-btn" class="btn ghost" type="button">התנתק</button>
-            <button id="logout-all-btn" class="btn ghost" type="button">
+            <button id="logout-btn" class="btn btn-sm ghost" type="button">התנתק</button>
+            <button id="logout-all-btn" class="btn btn-sm ghost" type="button">
               נתק מכל המכשירים
             </button>
           </div>
@@ -81,7 +127,8 @@
 
         <div class="oauth-section">
           <h2>התראות דחיפה (Push)</h2>
-          <button id="enable-push-btn" class="btn ghost" type="button">
+          <p id="push-status" class="muted"></p>
+          <button id="enable-push-btn" class="btn btn-sm ghost" type="button">
             הפעל התראות במכשיר זה
           </button>
         </div>
@@ -92,13 +139,13 @@
           <h2>חשבון Google</h2>
           <p id="oauth-status" class="muted"></p>
           <div class="actions">
-            <a id="connect-google-btn" class="btn primary" href="/assistant/oauth/start">
+            <a id="connect-google-btn" class="btn btn-sm primary" href="/assistant/oauth/start">
               חבר חשבון Google
             </a>
-            <a id="reduce-google-btn" class="btn ghost hidden" href="/assistant/oauth/start?mode=reduce">
+            <a id="reduce-google-btn" class="btn btn-sm ghost hidden" href="/assistant/oauth/start?mode=reduce">
               הפחת הרשאות Google
             </a>
-            <button id="disconnect-google-btn" class="btn danger hidden" type="button">
+            <button id="disconnect-google-btn" class="btn btn-sm danger hidden" type="button">
               נתק חשבון Google
             </button>
           </div>
@@ -107,7 +154,7 @@
         <div class="divider"></div>
 
         <form id="preferences-form" class="prefs-form">
-          <h2>הרשאות כלים (מותר על ידך מול אושר ב-Google)</h2>
+          <h2>הרשאות כלים</h2>
 
           <div class="toggle-row">
             <span>
@@ -152,6 +199,14 @@
 
           <label class="toggle-row">
             <span>
+              <strong>קלט קולי</strong>
+              <small class="muted">הקלטה ותמלול ישירות לתיבת הטקסט</small>
+            </span>
+            <input id="toggle-voice" type="checkbox" />
+          </label>
+
+          <label class="toggle-row">
+            <span>
               <strong>מרחב משפחתי משותף</strong>
               <small class="muted">רשימות וזמינות משותפת (ברירת מחדל כבוי)</small>
             </span>
@@ -163,10 +218,18 @@
           </button>
           <div id="prefs-feedback" class="prefs-feedback" role="status"></div>
         </form>
+
+        <div class="divider"></div>
+
+        <div class="routines-section">
+          <h2>רוטינות מתוזמנות</h2>
+          <p class="muted">בקש/י בצ׳אט ליצור רוטינה חדשה (יומית, שבועית או לפי שירותי Google), וכאן ניתן לנהל אותן.</p>
+          <div id="routines-list" class="routines-list"></div>
+        </div>
       </section>
     </section>
   </main>
 
-  <script src="/app.js?v=10" defer></script>
+  <script src="/app.js?v=23" defer></script>
 </body>
 </html>

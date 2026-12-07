@@ -262,7 +262,12 @@ describe("Sprint 2: Prompt Safety, URL Stripping & Two-Layer Tools", () => {
         {gmailEnabled: false, calendarEnabled: true},
         store.get("users/userA/secrets/google_oauth") as never
       );
-      expect(bound.map((t) => t.name)).toEqual(["web_search"]);
+      expect(bound.map((t) => t.name)).toEqual([
+        "web_search",
+        "propose_research_job",
+        "save_document",
+        "create_routine",
+      ]);
 
       // Layer 2: direct forged execution of search_gmail is blocked
       const blocked = await executeWorkspaceTool(

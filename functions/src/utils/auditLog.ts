@@ -30,6 +30,20 @@ export type AuditEvent =
   | "action.approved"
   | "action.rejected"
   | "action.executed"
+  | "voice.transcribed"
+  | "voice.rejected"
+  | "research.proposed"
+  | "research.started"
+  | "research.completed"
+  | "research.failed"
+  | "document.updated"
+  | "document.deleted"
+  | "routine.created"
+  | "routine.updated"
+  | "routine.deleted"
+  | "routine.executed"
+  | "routine.skipped"
+  | "routine.failed"
   | "push.subscribed"
   | "push.sent";
 
@@ -37,6 +51,12 @@ export interface AuditMetadata {
   userId?: string;
   messageId?: string;
   actionId?: string;
+  jobId?: string;
+  docId?: string;
+  routineId?: string;
+  runKey?: string;
+  durationSec?: number;
+  byteSize?: number;
   routingMode?: string;
   statusCode?: number;
   reason?: string;

@@ -4,12 +4,39 @@
   const unauthCard = document.getElementById("unauth-card");
   const appShell = document.getElementById("app-shell");
   const chatCard = document.getElementById("chat-card");
+  const docsCard = document.getElementById("docs-card");
   const settingsCard = document.getElementById("settings-card");
   const tabChat = document.getElementById("tab-chat");
+  const tabDocs = document.getElementById("tab-docs");
   const tabSettings = document.getElementById("tab-settings");
+
+  const micBtn = document.getElementById("mic-btn");
+  const voiceBar = document.getElementById("voice-bar");
+  const voiceTimerEl = document.getElementById("voice-timer");
+  const voiceCancelBtn = document.getElementById("voice-cancel-btn");
+
+  const docsListView = document.getElementById("docs-list-view");
+  const docsListEl = document.getElementById("docs-list");
+  const docViewer = document.getElementById("doc-viewer");
+  const docPrintable = document.getElementById("doc-printable");
+  const docViewTitle = document.getElementById("doc-view-title");
+  const docViewBody = document.getElementById("doc-view-body");
+  const docViewSources = document.getElementById("doc-view-sources");
+  const docBackBtn = document.getElementById("doc-back-btn");
+  const docEditBtn = document.getElementById("doc-edit-btn");
+  const docPrintBtn = document.getElementById("doc-print-btn");
+  const docCopyBtn = document.getElementById("doc-copy-btn");
+  const docDlBtn = document.getElementById("doc-dl-btn");
+  const docDelBtn = document.getElementById("doc-del-btn");
+  const docEditor = document.getElementById("doc-editor");
+  const docEditTitle = document.getElementById("doc-edit-title");
+  const docEditContent = document.getElementById("doc-edit-content");
+  const docSaveBtn = document.getElementById("doc-save-btn");
+  const docCancelEditBtn = document.getElementById("doc-cancel-edit-btn");
 
   const chatMessagesEl = document.getElementById("chat-messages");
   const floatingDateEl = document.getElementById("floating-date");
+  const scrollBottomBtn = document.getElementById("scroll-bottom-btn");
   const pendingActionsEl = document.getElementById("pending-actions");
   const chatForm = document.getElementById("chat-form");
   const chatInput = document.getElementById("chat-input");
@@ -19,6 +46,7 @@
   const logoutBtn = document.getElementById("logout-btn");
   const logoutAllBtn = document.getElementById("logout-all-btn");
   const enablePushBtn = document.getElementById("enable-push-btn");
+  const pushStatusEl = document.getElementById("push-status");
   const disconnectBtn = document.getElementById("disconnect-google-btn");
   const reduceBtn = document.getElementById("reduce-google-btn");
   const connectBtn = document.getElementById("connect-google-btn");
@@ -37,15 +65,20 @@
   const grantedTasksEl = document.getElementById("granted-tasks");
   const upgradeCalLink = document.getElementById("upgrade-cal-link");
   const upgradeTasksLink = document.getElementById("upgrade-tasks-link");
+  const toggleVoice = document.getElementById("toggle-voice");
   const toggleFamily = document.getElementById("toggle-family");
   const prefsFeedbackEl = document.getElementById("prefs-feedback");
+  const routinesListEl = document.getElementById("routines-list");
 
   let pendingToken = "";
   let isGoogleConnected = false;
   let pollTimer = null;
   let scrollFadeTimer = null;
   let prefsFeedbackTimer = null;
+  let bannerTimer = null;
+  let bannerHideTimer = null;
   let lastRenderedDateKey = "";
+  let lastInputWasVoice = false;
 
   function showPrefsFeedback(message, isError) {
     prefsFeedbackEl.textContent = message;
@@ -97,7 +130,7 @@
     }
   }
 
-  function appendBubble(role, content, timestampMs) {
+  function appendBubble(role, content, timestampMs, kind) {
     const ts = timestampMs || Date.now();
     const dateKey = toDateKey(ts);
     const dateLabel = formatDateLabel(ts);
@@ -116,6 +149,13 @@
     bubble.className = `msg-bubble ${role === "user" ? "user" : "model"}`;
     bubble.dataset.dateLabel = dateLabel;
 
+    if (kind === "routine" && role === "model") {
+      const tag = document.createElement("div");
+      tag.className = "routine-tag";
+      tag.textContent = "רוטינה מתוזמנת";
+      bubble.appendChild(tag);
+    }
+
     // Strict DOM-node rendering (no innerHTML) to prevent XSS
     const textEl = document.createElement("div");
     renderSafeFormattedText(textEl, content || "");
@@ -132,7 +172,15 @@
 
   function showBanner(message, isError) {
     statusBanner.textContent = message;
-    statusBanner.className = `banner ${isError ? "err" : "ok"}`;
+    statusBanner.className = `banner visible ${isError ? "err" : "ok"}`;
+    if (bannerTimer) clearTimeout(bannerTimer);
+    if (bannerHideTimer) clearTimeout(bannerHideTimer);
+    bannerTimer = setTimeout(() => {
+      statusBanner.classList.remove("visible");
+      bannerHideTimer = setTimeout(() => {
+        statusBanner.classList.add("hidden");
+      }, 350);
+    }, 2000);
   }
 
   function extractHashToken() {
@@ -148,11 +196,30 @@
     chatMessagesEl.textContent = "";
     lastRenderedDateKey = "";
     for (const msg of messages) {
-      appendBubble(msg.role, msg.content, msg.timestampMs);
+      appendBubble(msg.role, msg.content, msg.timestampMs, msg.kind);
     }
   }
 
+  function updateScrollBottomVisibility() {
+    if (!scrollBottomBtn) return;
+    const dist =
+      chatMessagesEl.scrollHeight -
+      chatMessagesEl.scrollTop -
+      chatMessagesEl.clientHeight;
+    scrollBottomBtn.classList.toggle("hidden", dist <= 40);
+  }
+
+  if (scrollBottomBtn) {
+    scrollBottomBtn.addEventListener("click", () => {
+      chatMessagesEl.scrollTo({
+        top: chatMessagesEl.scrollHeight,
+        behavior: "smooth",
+      });
+    });
+  }
+
   chatMessagesEl.addEventListener("scroll", () => {
+    updateScrollBottomVisibility();
     const containerTop = chatMessagesEl.getBoundingClientRect().top;
     const bubbles = chatMessagesEl.querySelectorAll(".msg-bubble");
     let activeLabel = "";
@@ -217,8 +284,108 @@
     return lines.join("\n");
   }
 
-  function renderPendingActions(actions) {
+  let activeDoc = null;
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let voiceInterval = null;
+  let voiceStartMs = 0;
+  let voiceCanceled = false;
+
+  function renderRichMarkdown(container, mdText) {
+    container.textContent = "";
+    const lines = (mdText || "").split(/\r?\n/);
+    let currentUl = null;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        currentUl = null;
+        continue;
+      }
+      if (line.startsWith("### ")) {
+        currentUl = null;
+        const h3 = document.createElement("h3");
+        renderSafeFormattedText(h3, line.slice(4));
+        container.appendChild(h3);
+      } else if (line.startsWith("## ") || line.startsWith("# ")) {
+        currentUl = null;
+        const h2 = document.createElement("h2");
+        renderSafeFormattedText(h2, line.replace(/^#{1,2}\s+/, ""));
+        container.appendChild(h2);
+      } else if (line.startsWith("- ") || line.startsWith("* ")) {
+        if (!currentUl) {
+          currentUl = document.createElement("ul");
+          container.appendChild(currentUl);
+        }
+        const li = document.createElement("li");
+        renderSafeFormattedText(li, line.slice(2));
+        currentUl.appendChild(li);
+      } else {
+        currentUl = null;
+        const p = document.createElement("p");
+        renderSafeFormattedText(p, line);
+        container.appendChild(p);
+      }
+    }
+  }
+
+  function renderPendingActions(actions, researchJobs) {
     pendingActionsEl.textContent = "";
+    for (const job of researchJobs || []) {
+      const card = document.createElement("div");
+      card.className = "action-card";
+      const title = document.createElement("div");
+      title.className = "action-card-title";
+      title.textContent =
+        job.status === "running" ?
+          `מחקר פועל ברקע: ${job.title}` :
+          `אישור התחלת מחקר: ${job.title}`;
+      card.appendChild(title);
+
+      const details = document.createElement("div");
+      details.className = "action-card-details";
+      details.textContent = job.brief;
+      card.appendChild(details);
+
+      if (job.status === "pending") {
+        const btns = document.createElement("div");
+        btns.className = "action-card-btns";
+
+        const startBtn = document.createElement("button");
+        startBtn.type = "button";
+        startBtn.className = "btn primary";
+        startBtn.textContent = "התחל מחקר";
+        startBtn.addEventListener("click", async () => {
+          startBtn.disabled = true;
+          const r = await fetch(
+            `/assistant/api/research/${encodeURIComponent(job.jobId)}/start`,
+            {method: "POST", credentials: "same-origin"}
+          );
+          if (r.ok) {
+            showBanner("המחקר התחיל ברקע! תקבל/י התראה כשיהיה מוכן.", false);
+          } else {
+            showBanner("לא ניתן להתחיל מחקר (מגבלה יומית או מחקר פעיל).", true);
+          }
+          await loadChatHistory();
+        });
+
+        const rejBtn = document.createElement("button");
+        rejBtn.type = "button";
+        rejBtn.className = "btn ghost";
+        rejBtn.textContent = "דחה";
+        rejBtn.addEventListener("click", async () => {
+          await fetch(
+            `/assistant/api/research/${encodeURIComponent(job.jobId)}/reject`,
+            {method: "POST", credentials: "same-origin"}
+          );
+          await loadChatHistory();
+        });
+
+        btns.appendChild(startBtn);
+        btns.appendChild(rejBtn);
+        card.appendChild(btns);
+      }
+      pendingActionsEl.appendChild(card);
+    }
     for (const act of actions || []) {
       const card = document.createElement("div");
       card.className = "action-card";
@@ -279,7 +446,24 @@
     }
   }
 
-  function startReplyPolling(expectedMinLen) {
+  function showTempAckBubble(isVoice) {
+    const existing = document.getElementById("temp-ack-badge");
+    if (existing) existing.remove();
+    const userBubbles = chatMessagesEl.querySelectorAll(".msg-bubble.user");
+    const target = userBubbles[userBubbles.length - 1];
+    if (!target) return;
+    const pool = isVoice ? ["👂", "👍"] : ["👀", "👍", "⏳"];
+    const emoji = pool[Math.floor(Math.random() * pool.length)];
+    const badge = document.createElement("span");
+    badge.id = "temp-ack-badge";
+    badge.className = "reaction-badge";
+    badge.textContent = emoji;
+    target.appendChild(badge);
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  }
+
+  function startReplyPolling(expectedMinLen, isVoice = false) {
+    showTempAckBubble(isVoice);
     if (pollTimer) clearInterval(pollTimer);
     let attempts = 0;
     pollTimer = setInterval(async () => {
@@ -294,7 +478,10 @@
         const last = msgs[msgs.length - 1];
         if (msgs.length >= expectedMinLen && last && last.role === "model") {
           renderMessages(msgs);
-          renderPendingActions(d.pendingActions || []);
+          renderPendingActions(
+            d.pendingActions || [],
+            d.pendingResearchJobs || []
+          );
           clearInterval(pollTimer);
           pollTimer = null;
           return;
@@ -316,7 +503,10 @@
       const data = await res.json();
       const msgs = data.messages || [];
       renderMessages(msgs);
-      renderPendingActions(data.pendingActions || []);
+      renderPendingActions(
+        data.pendingActions || [],
+        data.pendingResearchJobs || []
+      );
       const last = msgs[msgs.length - 1];
       if (last && last.role === "user") {
         startReplyPolling(msgs.length + 1);
@@ -351,6 +541,34 @@
       size: "large",
       text: "signin_with",
     });
+  }
+
+  async function updatePushStatusUi() {
+    if (!pushStatusEl || !enablePushBtn) return;
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+      pushStatusEl.textContent = "הדפדפן אינו תומך בהתראות דחיפה.";
+      enablePushBtn.classList.add("hidden");
+      return;
+    }
+    if (Notification.permission === "denied") {
+      pushStatusEl.textContent = "הרשאת התראות חסומה בהגדרות הדפדפן.";
+      enablePushBtn.disabled = true;
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = reg ? await reg.pushManager.getSubscription() : null;
+      if (Notification.permission === "granted" && sub) {
+        pushStatusEl.textContent = "התראות דחיפה פעילות במכשיר זה ✓";
+        enablePushBtn.classList.add("hidden");
+      } else {
+        pushStatusEl.textContent = "התראות דחיפה לא הופעלו עדיין במכשיר זה.";
+        enablePushBtn.classList.remove("hidden");
+        enablePushBtn.disabled = false;
+      }
+    } catch (_err) {
+      pushStatusEl.textContent = "התראות דחיפה לא הופעלו עדיין במכשיר זה.";
+    }
   }
 
   async function loadPreferences() {
@@ -397,18 +615,25 @@
     if (data.googleConnected) {
       oauthStatusEl.textContent = data.needsReconnect ?
         "נדרש חיבור מחדש של חשבון Google." :
-        "חשבון Google מחובר.";
+        "חשבון Google מחובר ✓";
       disconnectBtn.classList.remove("hidden");
+      connectBtn.classList.toggle("hidden", !data.needsReconnect);
       connectBtn.textContent = "חבר מחדש Google";
     } else {
       oauthStatusEl.textContent = "חשבון Google אינו מחובר.";
       disconnectBtn.classList.add("hidden");
+      connectBtn.classList.remove("hidden");
       connectBtn.textContent = "חבר חשבון Google";
     }
+
+    await updatePushStatusUi();
 
     levelGmail.value = data.preferences.gmailLevel || "off";
     levelCalendar.value = data.preferences.calendarLevel || "off";
     levelTasks.value = data.preferences.tasksLevel || "off";
+    if (toggleVoice) {
+      toggleVoice.checked = data.preferences.voiceEnabled !== false;
+    }
     toggleFamily.checked = Boolean(data.preferences.familySharedEnabled);
 
     upgradeCalLink.classList.toggle("hidden", gl.calendar === "act");
@@ -422,19 +647,426 @@
     await loadChatHistory();
   }
 
+  async function loadDocumentsList() {
+    const res = await fetch("/assistant/api/documents", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    docsListEl.textContent = "";
+    if (!data.documents || data.documents.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "אין מסמכים שמורים עדיין. בקש/י בצ׳אט לתכנן טיול או לחקור נושא.";
+      docsListEl.appendChild(empty);
+      return;
+    }
+    for (const d of data.documents) {
+      const row = document.createElement("div");
+      row.className = "doc-item";
+      const t = document.createElement("strong");
+      t.textContent = d.title;
+      const dt = document.createElement("span");
+      dt.className = "muted";
+      dt.textContent = formatDateLabel(d.updatedAtMs);
+      row.appendChild(t);
+      row.appendChild(dt);
+      row.addEventListener("click", () => openDocument(d.docId));
+      docsListEl.appendChild(row);
+    }
+  }
+
+  async function openDocument(docId) {
+    const res = await fetch(
+      `/assistant/api/documents/${encodeURIComponent(docId)}`,
+      {credentials: "same-origin", cache: "no-store"}
+    );
+    if (!res.ok) return;
+    activeDoc = await res.json();
+    docsListView.classList.add("hidden");
+    docViewer.classList.remove("hidden");
+    docEditor.classList.add("hidden");
+    docPrintable.classList.remove("hidden");
+
+    docViewTitle.textContent = activeDoc.title;
+    renderRichMarkdown(docViewBody, activeDoc.content);
+    docViewSources.textContent = "";
+    if (activeDoc.sources && activeDoc.sources.length > 0) {
+      const h = document.createElement("strong");
+      h.textContent = "מקורות:";
+      docViewSources.appendChild(h);
+      for (const s of activeDoc.sources) {
+        if (s.url && s.url.startsWith("https://")) {
+          const a = document.createElement("a");
+          a.href = s.url;
+          a.target = "_blank";
+          a.rel = "noreferrer noopener";
+          a.textContent = s.title || s.url;
+          docViewSources.appendChild(a);
+        }
+      }
+    }
+  }
+
+  async function loadRoutines() {
+    if (!routinesListEl) return;
+    const res = await fetch("/assistant/api/routines", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    routinesListEl.textContent = "";
+    const routines = data.routines || [];
+    if (routines.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "אין רוטינות מתוזמנות עדיין.";
+      routinesListEl.appendChild(p);
+      return;
+    }
+    const dayNames = ["א׳", "ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳"];
+    for (const r of routines) {
+      const item = document.createElement("div");
+      item.className = "routine-item";
+
+      const head = document.createElement("div");
+      head.className = "routine-item-head";
+      const title = document.createElement("strong");
+      title.textContent = r.title;
+      const sched = document.createElement("span");
+      sched.className = "muted";
+      const daysTxt = (r.days || []).map((d) => dayNames[d] || d).join(",");
+      sched.textContent = `${r.time} (${daysTxt}) · ${r.enabled ? "פעיל" : "מושהה"}`;
+      head.appendChild(title);
+      head.appendChild(sched);
+      item.appendChild(head);
+
+      const pr = document.createElement("div");
+      pr.className = "routine-item-prompt";
+      pr.textContent = r.prompt;
+      item.appendChild(pr);
+
+      const btns = document.createElement("div");
+      btns.className = "actions";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "btn ghost";
+      toggleBtn.textContent = r.enabled ? "השהה" : "הפעל";
+      toggleBtn.addEventListener("click", async () => {
+        await fetch(`/assistant/api/routines/${encodeURIComponent(r.routineId)}`, {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({enabled: !r.enabled}),
+        });
+        await loadRoutines();
+      });
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn ghost";
+      editBtn.textContent = "ערוך שעה";
+      editBtn.addEventListener("click", async () => {
+        const nextTime = window.prompt("שעה חדשה (HH:MM):", r.time);
+        if (!nextTime || !/^([01]\d|2[0-3]):[0-5]\d$/.test(nextTime.trim())) {
+          return;
+        }
+        await fetch(`/assistant/api/routines/${encodeURIComponent(r.routineId)}`, {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({time: nextTime.trim()}),
+        });
+        await loadRoutines();
+      });
+
+      const runBtn = document.createElement("button");
+      runBtn.type = "button";
+      runBtn.className = "btn ghost";
+      runBtn.textContent = "הרץ עכשיו";
+      runBtn.addEventListener("click", async () => {
+        await fetch(
+          `/assistant/api/routines/${encodeURIComponent(r.routineId)}/run`,
+          {method: "POST", credentials: "same-origin"}
+        );
+        showPrefsFeedback("הרוטינה הופעלה ברקע.", false);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn danger";
+      delBtn.textContent = "מחק";
+      delBtn.addEventListener("click", async () => {
+        await fetch(
+          `/assistant/api/routines/${encodeURIComponent(r.routineId)}`,
+          {method: "DELETE", credentials: "same-origin"}
+        );
+        await loadRoutines();
+      });
+
+      btns.appendChild(toggleBtn);
+      btns.appendChild(editBtn);
+      btns.appendChild(runBtn);
+      btns.appendChild(delBtn);
+      item.appendChild(btns);
+      routinesListEl.appendChild(item);
+    }
+  }
+
   tabChat.addEventListener("click", () => {
     tabChat.classList.add("active");
+    tabDocs.classList.remove("active");
     tabSettings.classList.remove("active");
     chatCard.classList.remove("hidden");
+    docsCard.classList.add("hidden");
     settingsCard.classList.add("hidden");
   });
 
-  tabSettings.addEventListener("click", () => {
+  tabDocs.addEventListener("click", async () => {
+    tabDocs.classList.add("active");
+    tabChat.classList.remove("active");
+    tabSettings.classList.remove("active");
+    docsCard.classList.remove("hidden");
+    chatCard.classList.add("hidden");
+    settingsCard.classList.add("hidden");
+    docsListView.classList.remove("hidden");
+    docViewer.classList.add("hidden");
+    await loadDocumentsList();
+  });
+
+  tabSettings.addEventListener("click", async () => {
     tabSettings.classList.add("active");
     tabChat.classList.remove("active");
+    tabDocs.classList.remove("active");
     settingsCard.classList.remove("hidden");
     chatCard.classList.add("hidden");
+    docsCard.classList.add("hidden");
+    await loadRoutines();
   });
+
+  docBackBtn.addEventListener("click", async () => {
+    docViewer.classList.add("hidden");
+    docsListView.classList.remove("hidden");
+    await loadDocumentsList();
+  });
+
+  docPrintBtn.addEventListener("click", () => window.print());
+
+  docCopyBtn.addEventListener("click", async () => {
+    if (!activeDoc) return;
+    await navigator.clipboard.writeText(`${activeDoc.title}\n\n${activeDoc.content}`);
+    showBanner("המסמך הועתק ללוח.", false);
+  });
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  docDlBtn.addEventListener("click", () => {
+    if (!activeDoc) return;
+    const bodyHtml = escapeHtml(activeDoc.content)
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .split(/\r?\n/)
+      .map((line) => {
+        const t = line.trim();
+        if (!t) return "<br/>";
+        if (t.startsWith("### ")) return `<h3>${t.slice(4)}</h3>`;
+        if (t.startsWith("## ") || t.startsWith("# ")) {
+          return `<h2>${t.replace(/^#{1,2}\s+/, "")}</h2>`;
+        }
+        if (t.startsWith("- ") || t.startsWith("* ")) {
+          return `<p style="margin:2px 0;">• ${t.slice(2)}</p>`;
+        }
+        return `<p style="margin:4px 0;">${t}</p>`;
+      })
+      .join("\n");
+
+    const sourcesHtml = (activeDoc.sources || [])
+      .filter((s) => s.url && s.url.startsWith("https://"))
+      .map(
+        (s) =>
+          `<li><a href="${escapeHtml(s.url)}">${escapeHtml(s.title || s.url)}</a></li>`
+      )
+      .join("");
+
+    const wordDoc =
+      "<html xmlns:o='urn:schemas-microsoft-com:office:office' " +
+      "xmlns:w='urn:schemas-microsoft-com:office:word' dir='rtl' lang='he'>" +
+      "<head><meta charset='utf-8'><title>" +
+      escapeHtml(activeDoc.title) +
+      "</title></head><body style='font-family:Arial,sans-serif;direction:rtl;'>" +
+      `<h1>${escapeHtml(activeDoc.title)}</h1>` +
+      bodyHtml +
+      (sourcesHtml ? `<h3>מקורות</h3><ul>${sourcesHtml}</ul>` : "") +
+      "</body></html>";
+
+    const blob = new Blob(["\ufeff", wordDoc], {
+      type: "application/msword;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${activeDoc.title.slice(0, 40)}.doc`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  docEditBtn.addEventListener("click", () => {
+    if (!activeDoc) return;
+    docEditTitle.value = activeDoc.title;
+    docEditContent.value = activeDoc.content;
+    docPrintable.classList.add("hidden");
+    docEditor.classList.remove("hidden");
+  });
+
+  docCancelEditBtn.addEventListener("click", () => {
+    docEditor.classList.add("hidden");
+    docPrintable.classList.remove("hidden");
+  });
+
+  docSaveBtn.addEventListener("click", async () => {
+    if (!activeDoc) return;
+    const r = await fetch(
+      `/assistant/api/documents/${encodeURIComponent(activeDoc.docId)}`,
+      {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          title: docEditTitle.value.trim(),
+          content: docEditContent.value.trim(),
+        }),
+      }
+    );
+    if (r.ok) {
+      await openDocument(activeDoc.docId);
+      showBanner("המסמך עודכן.", false);
+    }
+  });
+
+  docDelBtn.addEventListener("click", async () => {
+    if (!activeDoc) return;
+    const r = await fetch(
+      `/assistant/api/documents/${encodeURIComponent(activeDoc.docId)}`,
+      {method: "DELETE", credentials: "same-origin"}
+    );
+    if (r.ok) {
+      docViewer.classList.add("hidden");
+      docsListView.classList.remove("hidden");
+      await loadDocumentsList();
+    }
+  });
+
+  function stopVoiceTimer() {
+    if (voiceInterval) clearInterval(voiceInterval);
+    voiceInterval = null;
+    voiceBar.classList.add("hidden");
+    micBtn.textContent = "🎤";
+  }
+
+  micBtn.addEventListener("click", async () => {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      voiceCanceled = false;
+      mediaRecorder.stop();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      showBanner("הדפדפן אינו תומך בהקלטה. ניתן להשתמש בהכתבת המקלדת.", true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const mimeType = MediaRecorder.isTypeSupported("audio/mp4") ?
+        "audio/mp4" :
+        "audio/webm";
+      audioChunks = [];
+      voiceCanceled = false;
+      mediaRecorder = new MediaRecorder(stream, {mimeType});
+      voiceStartMs = Date.now();
+      micBtn.textContent = "⏹";
+      voiceBar.classList.remove("hidden");
+      voiceTimerEl.textContent = "00:00 / 02:00";
+
+      voiceInterval = setInterval(() => {
+        const sec = Math.floor((Date.now() - voiceStartMs) / 1000);
+        const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+        const ss = String(sec % 60).padStart(2, "0");
+        voiceTimerEl.textContent = `${mm}:${ss} / 02:00`;
+        if (sec >= 120 && mediaRecorder?.state === "recording") {
+          mediaRecorder.stop();
+        }
+      }, 500);
+
+      mediaRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        stopVoiceTimer();
+        stream.getTracks().forEach((t) => t.stop());
+        if (voiceCanceled || audioChunks.length === 0) return;
+
+        const durationSec = Math.max(
+          1,
+          Math.min(120, Math.round((Date.now() - voiceStartMs) / 1000))
+        );
+        const blob = new Blob(audioChunks, {type: mimeType});
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) {
+          bin += String.fromCharCode(bytes[i]);
+        }
+        const audioBase64 = btoa(bin);
+
+        micBtn.disabled = true;
+        const r = await fetch("/assistant/api/voice/transcribe", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({audioBase64, mimeType, durationSec}),
+        });
+        micBtn.disabled = false;
+
+        if (r.ok) {
+          const data = await r.json();
+          chatInput.value = data.transcript || "";
+          lastInputWasVoice = true;
+          autoResizeChatInput();
+          chatInput.focus();
+        } else {
+          showBanner("התמלול נכשל או חרגת מהמכסה היומית.", true);
+        }
+      };
+
+      mediaRecorder.start();
+    } catch (_err) {
+      showBanner("אין הרשאה למיקרופון. ניתן להשתמש בהכתבת המקלדת.", true);
+    }
+  });
+
+  voiceCancelBtn.addEventListener("click", () => {
+    voiceCanceled = true;
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+    } else {
+      stopVoiceTimer();
+    }
+  });
+
+  function autoResizeChatInput() {
+    chatInput.style.height = "auto";
+    chatInput.style.height = `${Math.min(chatInput.scrollHeight, 100)}px`;
+  }
+
+  chatInput.addEventListener("input", autoResizeChatInput);
 
   chatForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -442,10 +1074,14 @@
     if (!text) return;
 
     const messageId = crypto.randomUUID();
+    const usedVoice = lastInputWasVoice;
+    lastInputWasVoice = false;
     chatInput.value = "";
+    autoResizeChatInput();
     chatInput.blur();
     const prevCount = chatMessagesEl.querySelectorAll(".msg-bubble").length;
     appendBubble("user", text, Date.now());
+    showTempAckBubble(usedVoice);
 
     const res = await fetch("/assistant/api/chat", {
       method: "POST",
@@ -459,7 +1095,7 @@
       return;
     }
 
-    startReplyPolling(prevCount + 2);
+    startReplyPolling(prevCount + 2, usedVoice);
   });
 
   function urlBase64ToUint8Array(base64String) {
@@ -516,6 +1152,7 @@
     });
     if (res.ok) {
       showBanner("התראות דחיפה הופעלו למכשיר זה.", false);
+      await updatePushStatusUi();
     }
   });
 
@@ -550,6 +1187,7 @@
         gmailLevel: levelGmail.value,
         calendarLevel: levelCalendar.value,
         tasksLevel: levelTasks.value,
+        voiceEnabled: toggleVoice ? toggleVoice.checked : true,
         familySharedEnabled: toggleFamily.checked,
       }),
     });
@@ -627,6 +1265,16 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => undefined);
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (
+      document.visibilityState === "visible" &&
+      appShell &&
+      !appShell.classList.contains("hidden")
+    ) {
+      loadChatHistory();
+    }
+  });
 
   extractHashToken();
   if (window.location.search.includes("connected=1")) {

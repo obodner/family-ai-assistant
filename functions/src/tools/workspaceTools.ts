@@ -1,19 +1,26 @@
+import * as crypto from "crypto";
 import {FunctionDeclaration, GoogleGenAI, Type} from "@google/genai";
-import {Firestore} from "firebase-admin/firestore";
+import {Firestore, Timestamp} from "firebase-admin/firestore";
 import {OAuth2Client} from "google-auth-library";
 import {z} from "zod";
 import {
+  CreateRoutinePayloadSchema,
   GoogleOAuthSecret,
   PendingActionTool,
+  ProposeResearchPayloadSchema,
+  SaveDocumentPayloadSchema,
+  UserDocumentDoc,
   UserPreferences,
 } from "../types/schema.js";
 import {
   createPendingAction,
   validateActionPayload,
 } from "../handlers/actions.js";
+import {createPendingResearchJob} from "../handlers/research.js";
+import {createUserRoutine} from "../handlers/routines.js";
 import {logAction} from "../utils/auditLog.js";
 import {decryptToken, KmsClientLike} from "../utils/kms.js";
-import {wrapUntrustedData} from "../utils/promptSafety.js";
+import {stripAllUrls, wrapUntrustedData} from "../utils/promptSafety.js";
 import {sanitizeError} from "../utils/sanitize.js";
 
 const MAX_BODY_CHARS = 1500;
@@ -187,6 +194,82 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       required: ["eventId"],
     },
   },
+  propose_research_job: {
+    name: "propose_research_job",
+    description:
+      "Propose an isolated deep research or trip-planning job after asking " +
+      "clarifying questions. Saves a rich-text document upon user approval.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {type: Type.STRING, description: "Document title"},
+        brief: {
+          type: Type.STRING,
+          description: "Focused research/trip brief (no private user data)",
+        },
+        docType: {
+          type: Type.STRING,
+          description: "One of: trip_plan, research, comparison",
+        },
+      },
+      required: ["title", "brief"],
+    },
+  },
+  save_document: {
+    name: "save_document",
+    description:
+      "Save a plan, summary, or itinerary directly into the user's in-app " +
+      "'Documents' (מסמכים) tab as a printable rich-text Markdown document.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {type: Type.STRING, description: "Document title"},
+        content: {
+          type: Type.STRING,
+          description: "Rich Markdown content (## headings, bullets, **bold**)",
+        },
+        docType: {
+          type: Type.STRING,
+          description: "One of: trip_plan, research, comparison",
+        },
+      },
+      required: ["title", "content"],
+    },
+  },
+  create_routine: {
+    name: "create_routine",
+    description:
+      "Create a recurring scheduled routine for the user (daily, weekdays, " +
+      "or weekly) using any prompt and allowed sources (gmail, calendar, " +
+      "tasks, web_search). Always state the exact schedule and prompt back " +
+      "to the user so they can review or adjust it.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {type: Type.STRING, description: "Short routine title"},
+        prompt: {
+          type: Type.STRING,
+          description: "Instruction to run on schedule",
+        },
+        days: {
+          type: Type.ARRAY,
+          items: {type: Type.INTEGER},
+          description: "Weekdays 0=Sun..6=Sat (e.g. [0,1,2,3,4,5,6] daily)",
+        },
+        time: {type: Type.STRING, description: "24h HH:MM in Asia/Jerusalem"},
+        allowedSources: {
+          type: Type.ARRAY,
+          items: {type: Type.STRING},
+          description: "Subset of: gmail, calendar, tasks, web_search",
+        },
+        allowTaskProposals: {
+          type: Type.BOOLEAN,
+          description: "Allow suggesting up to 3 tasks per run",
+        },
+      },
+      required: ["title", "prompt", "days", "time"],
+    },
+  },
 };
 
 const TOOL_REQUIREMENTS: Record<
@@ -281,7 +364,12 @@ export function getBoundTools(
   prefs: Partial<UserPreferences>,
   secret: GoogleOAuthSecret | null
 ): FunctionDeclaration[] {
-  const bound: FunctionDeclaration[] = [TOOL_DECLARATIONS.web_search];
+  const bound: FunctionDeclaration[] = [
+    TOOL_DECLARATIONS.web_search,
+    TOOL_DECLARATIONS.propose_research_job,
+    TOOL_DECLARATIONS.save_document,
+    TOOL_DECLARATIONS.create_routine,
+  ];
   if (!secret || secret.needsReconnect) {
     return bound;
   }
@@ -308,6 +396,7 @@ export interface WorkspaceToolDeps {
   fetchFn?: typeof fetch;
   getAccessToken?: (refreshToken: string) => Promise<string>;
   runWebSearch?: (query: string) => Promise<string>;
+  blockRoutineCreation?: boolean;
 }
 
 /**
@@ -369,6 +458,78 @@ export async function executeWorkspaceTool(
     }
     logAction("tool.executed", {userId, toolName, resultCount: answer ? 1 : 0});
     return wrapUntrustedData("web_search", {answer});
+  }
+
+  if (toolName === "propose_research_job") {
+    const parsed = ProposeResearchPayloadSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const jobId = await createPendingResearchJob(
+      deps.db,
+      userId,
+      parsed.data.title,
+      parsed.data.brief,
+      parsed.data.docType
+    );
+    return JSON.stringify({
+      status: "awaiting_user_approval",
+      jobId,
+      message: "Research brief proposed. User must click Start Research.",
+    });
+  }
+
+  if (toolName === "save_document") {
+    const parsed = SaveDocumentPayloadSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const now = Timestamp.now();
+    const docId = crypto.randomUUID();
+    const docData: UserDocumentDoc = {
+      title: parsed.data.title,
+      docType: parsed.data.docType,
+      content: stripAllUrls(parsed.data.content),
+      sources: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    await deps.db
+      .collection("users")
+      .doc(userId)
+      .collection("documents")
+      .doc(docId)
+      .set(docData);
+    logAction("document.updated", {userId, docId});
+    return JSON.stringify({
+      status: "saved",
+      docId,
+      message: "Saved to the user's in-app Documents (מסמכים) tab.",
+    });
+  }
+
+  if (toolName === "create_routine") {
+    if (deps.blockRoutineCreation) {
+      logAction("tool.blocked", {
+        userId,
+        toolName,
+        reason: "external_untrusted_data_in_turn",
+      }, "warn");
+      return JSON.stringify({error: "BLOCKED_AFTER_EXTERNAL_DATA"});
+    }
+    const parsed = CreateRoutinePayloadSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const created = await createUserRoutine(deps.db, userId, parsed.data);
+    if (!created) {
+      return JSON.stringify({error: "MAX_ROUTINES_REACHED"});
+    }
+    return JSON.stringify({
+      status: "created",
+      routineId: created.routineId,
+      ...parsed.data,
+    });
   }
 
   const req = TOOL_REQUIREMENTS[toolName];

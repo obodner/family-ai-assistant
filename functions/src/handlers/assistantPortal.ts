@@ -5,6 +5,7 @@ import * as logger from "firebase-functions/logger";
 import {defineSecret} from "firebase-functions/params";
 import {onDocumentUpdated} from "firebase-functions/v2/firestore";
 import {onRequest, Request} from "firebase-functions/v2/https";
+import {onSchedule} from "firebase-functions/v2/scheduler";
 import {onTaskDispatched} from "firebase-functions/v2/tasks";
 import {getFunctions} from "firebase-admin/functions";
 import {
@@ -42,6 +43,28 @@ import {
   sendDefaultWebPush,
   TurnTaskPayload,
 } from "./chat.js";
+import {
+  handleDeleteDocument,
+  handleGetDocument,
+  handleListDocuments,
+  handleRejectResearchJob,
+  handleStartResearchJob,
+  handleUpdateDocument,
+  processResearchJob,
+  ResearchApiDeps,
+  ResearchTaskPayload,
+} from "./research.js";
+import {
+  handleDeleteRoutine,
+  handleListRoutines,
+  handleRunRoutineNow,
+  handleUpdateRoutine,
+  processRoutineRun,
+  RoutineApiDeps,
+  RoutineTaskPayload,
+  runRoutineSchedulerTick,
+} from "./routines.js";
+import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
 import {
   buildGoogleOAuthClient,
   disconnectUserGoogleAccount,
@@ -165,6 +188,7 @@ export async function handleGetPreferences(
       gmailLevel,
       calendarLevel,
       tasksLevel,
+      voiceEnabled: prefs.voiceEnabled ?? true,
       familySharedEnabled: prefs.familySharedEnabled ?? false,
       systemPromptCustom: prefs.systemPromptCustom ?? "",
     },
@@ -258,6 +282,9 @@ export async function handleUpdatePreferences(
     gmailLevel,
     calendarLevel,
     tasksLevel,
+    ...(parsed.data.voiceEnabled !== undefined ?
+      {voiceEnabled: parsed.data.voiceEnabled} :
+      {}),
     familySharedEnabled: parsed.data.familySharedEnabled,
     ...(parsed.data.systemPromptCustom !== undefined ?
       {systemPromptCustom: parsed.data.systemPromptCustom} :
@@ -282,22 +309,30 @@ export async function handleUpdatePreferences(
   res.status(200).json({status: "updated", preferences: sanitizedPrefs});
 }
 
+export type AssistantAppDeps = OAuthDeps &
+  ChatDeps &
+  GoogleSignInDeps &
+  ActionDeps &
+  VoiceDeps &
+  ResearchApiDeps &
+  RoutineApiDeps;
+
 /**
  * Builds the Express application for /assistant/** routes.
  * @param {Function} getDeps Lazy dependency factory.
  * @return {express.Express} Configured Express app.
  */
 export function createAssistantApp(
-  getDeps: () => OAuthDeps & ChatDeps & GoogleSignInDeps & ActionDeps
+  getDeps: () => AssistantAppDeps
 ): express.Express {
   const app = express();
-  app.use(express.json({limit: "32kb"}));
+  app.use(express.json({limit: "15mb"}));
 
   const wrap = (
     fn: (
       req: Request,
       res: Response,
-      deps: OAuthDeps & ChatDeps & GoogleSignInDeps & ActionDeps
+      deps: AssistantAppDeps
     ) => Promise<void>
   ) => {
     return async (req: ExpressRequest, res: Response) => {
@@ -341,6 +376,57 @@ export function createAssistantApp(
       handleEditAction(r, s, d, req.params.actionId)
     )(req, res)
   );
+  app.post("/assistant/api/voice/transcribe", wrap(handleVoiceTranscribe));
+  app.post(
+    "/assistant/api/research/:jobId/start",
+    (req, res) => wrap((r, s, d) =>
+      handleStartResearchJob(r, s, d, req.params.jobId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/research/:jobId/reject",
+    (req, res) => wrap((r, s, d) =>
+      handleRejectResearchJob(r, s, d, req.params.jobId)
+    )(req, res)
+  );
+  app.get("/assistant/api/documents", wrap(handleListDocuments));
+  app.get(
+    "/assistant/api/documents/:docId",
+    (req, res) => wrap((r, s, d) =>
+      handleGetDocument(r, s, d, req.params.docId)
+    )(req, res)
+  );
+  app.patch(
+    "/assistant/api/documents/:docId",
+    (req, res) => wrap((r, s, d) =>
+      handleUpdateDocument(r, s, d, req.params.docId)
+    )(req, res)
+  );
+  app.delete(
+    "/assistant/api/documents/:docId",
+    (req, res) => wrap((r, s, d) =>
+      handleDeleteDocument(r, s, d, req.params.docId)
+    )(req, res)
+  );
+  app.get("/assistant/api/routines", wrap(handleListRoutines));
+  app.patch(
+    "/assistant/api/routines/:routineId",
+    (req, res) => wrap((r, s, d) =>
+      handleUpdateRoutine(r, s, d, req.params.routineId)
+    )(req, res)
+  );
+  app.delete(
+    "/assistant/api/routines/:routineId",
+    (req, res) => wrap((r, s, d) =>
+      handleDeleteRoutine(r, s, d, req.params.routineId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/routines/:routineId/run",
+    (req, res) => wrap((r, s, d) =>
+      handleRunRoutineNow(r, s, d, req.params.routineId)
+    )(req, res)
+  );
   app.get("/assistant/api/push/vapid-key", wrap(async (req, res, deps) => {
     const session = await resolveSession(req, deps);
     if (!session) {
@@ -363,8 +449,10 @@ const assistantApp = createAssistantApp(() => {
   const redirectUri =
     process.env.GOOGLE_OAUTH_REDIRECT_URI || DEFAULT_REDIRECT_URI;
   const db = getDefaultFirestore();
+  const projectId = process.env.GCLOUD_PROJECT || "familyai-assistant";
   return {
     db,
+    projectId,
     clientId,
     clientSecret,
     createOAuthClient: () =>
@@ -387,6 +475,18 @@ const assistantApp = createAssistantApp(() => {
     enqueueTurn: async (payload: TurnTaskPayload) => {
       const queue = getFunctions().taskQueue(
         "locations/europe-west1/functions/processAssistantTurnTask"
+      );
+      await queue.enqueue(payload);
+    },
+    enqueueResearchJob: async (payload: ResearchTaskPayload) => {
+      const queue = getFunctions().taskQueue(
+        "locations/europe-west1/functions/processResearchJobTask"
+      );
+      await queue.enqueue(payload);
+    },
+    enqueueRoutineRun: async (payload: RoutineTaskPayload) => {
+      const queue = getFunctions().taskQueue(
+        "locations/europe-west1/functions/processRoutineRunTask"
       );
       await queue.enqueue(payload);
     },
@@ -452,6 +552,7 @@ export const onFamilyMemberRemoved = onDocumentUpdated(
 export const processAssistantTurnTask = onTaskDispatched(
   {
     region: "europe-west1",
+    timeoutSeconds: 300,
     retryConfig: {maxAttempts: 3, minBackoffSeconds: 5},
     rateLimits: {maxConcurrentDispatches: 20},
     secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
@@ -461,6 +562,83 @@ export const processAssistantTurnTask = onTaskDispatched(
     const projectId = process.env.GCLOUD_PROJECT || "familyai-assistant";
     const privKey = vapidPrivateKey.value();
     await processAssistantTurn(
+      {
+        db: getDefaultFirestore(),
+        projectId,
+        clientId: googleOAuthClientId.value(),
+        clientSecret: googleOAuthClientSecret.value(),
+        sendWebPush: (sub, pushPayload) =>
+          sendDefaultWebPush(sub, pushPayload, privKey),
+      },
+      payload
+    );
+  }
+);
+
+/**
+ * Cloud Tasks worker executing an isolated research/trip job in Vertex AI eu.
+ */
+export const processResearchJobTask = onTaskDispatched(
+  {
+    region: "europe-west1",
+    timeoutSeconds: 200,
+    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 10},
+    secrets: [vapidPrivateKey],
+  },
+  async (req) => {
+    const payload = req.data as ResearchTaskPayload;
+    const projectId = process.env.GCLOUD_PROJECT || "familyai-assistant";
+    const privKey = vapidPrivateKey.value();
+    await processResearchJob(
+      {
+        db: getDefaultFirestore(),
+        projectId,
+        sendWebPush: (sub, pushPayload) =>
+          sendDefaultWebPush(sub, pushPayload, privKey),
+      },
+      payload
+    );
+  }
+);
+
+/**
+ * Cloud Scheduler tick every 5 minutes to enqueue due user routines.
+ */
+export const routineSchedulerTick = onSchedule(
+  {
+    schedule: "every 5 minutes",
+    region: "europe-west1",
+  },
+  async () => {
+    await runRoutineSchedulerTick({
+      db: getDefaultFirestore(),
+      enqueueRoutineRun: async (payload: RoutineTaskPayload) => {
+        const queue = getFunctions().taskQueue(
+          "locations/europe-west1/functions/processRoutineRunTask"
+        );
+        await queue.enqueue(payload);
+      },
+    });
+  }
+);
+
+/**
+ * Cloud Tasks worker executing a scheduled or manual routine run.
+ */
+export const processRoutineRunTask = onTaskDispatched(
+  {
+    region: "europe-west1",
+    timeoutSeconds: 180,
+    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 15},
+    secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
+  },
+  async (req) => {
+    const payload = req.data as RoutineTaskPayload;
+    const projectId = process.env.GCLOUD_PROJECT || "familyai-assistant";
+    const privKey = vapidPrivateKey.value();
+    await processRoutineRun(
       {
         db: getDefaultFirestore(),
         projectId,

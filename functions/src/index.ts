@@ -6,4 +6,7 @@ export {
   assistantApi,
   onFamilyMemberRemoved,
   processAssistantTurnTask,
+  processResearchJobTask,
+  processRoutineRunTask,
+  routineSchedulerTick,
 } from "./handlers/assistantPortal.js";

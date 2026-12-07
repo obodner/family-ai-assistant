@@ -79,6 +79,7 @@ export interface UserPreferences {
   gmailLevel?: ReadOnlyLevel;
   calendarLevel?: ReadActLevel;
   tasksLevel?: ReadActLevel;
+  voiceEnabled?: boolean;
   familySharedEnabled: boolean;
   systemPromptCustom?: string;
 }
@@ -90,6 +91,7 @@ export const UserPreferencesSchema = z.object({
   gmailLevel: ReadOnlyLevelSchema.optional(),
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
+  voiceEnabled: z.boolean().default(true),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
@@ -120,12 +122,14 @@ export const GoogleOAuthSecretSchema = z.object({
 export interface SessionMessage {
   role: "user" | "model";
   content: string;
+  kind?: "chat" | "routine";
   timestamp: Timestamp;
 }
 
 export const SessionMessageSchema = z.object({
   role: z.enum(["user", "model"]),
   content: z.string().min(1).max(16000),
+  kind: z.enum(["chat", "routine"]).optional(),
   timestamp: z.instanceof(Timestamp),
 });
 
@@ -268,6 +272,7 @@ export const UpdatePreferencesRequestSchema = z.object({
   gmailLevel: ReadOnlyLevelSchema.optional(),
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
+  voiceEnabled: z.boolean().optional(),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
@@ -316,6 +321,125 @@ export interface PendingActionDoc {
   createdAt: Timestamp;
   expiresAt: Timestamp;
   executedAt?: Timestamp;
+}
+
+export const VoiceTranscribeRequestSchema = z.object({
+  audioBase64: z.string().min(16).max(14_000_000),
+  mimeType: z.enum([
+    "audio/mp4",
+    "audio/webm",
+    "audio/ogg",
+    "audio/mpeg",
+    "audio/wav",
+  ]),
+  durationSec: z.number().int().min(1).max(120),
+});
+
+export const ResearchDocTypeSchema = z.enum([
+  "trip_plan",
+  "research",
+  "comparison",
+]);
+export type ResearchDocType = z.infer<typeof ResearchDocTypeSchema>;
+
+export const ProposeResearchPayloadSchema = z.object({
+  title: z.string().trim().min(2).max(150),
+  brief: z.string().trim().min(10).max(1500),
+  docType: ResearchDocTypeSchema.default("research"),
+});
+
+export interface ResearchSource {
+  title: string;
+  url: string;
+}
+
+export interface ResearchJobDoc {
+  userId: string;
+  title: string;
+  brief: string;
+  docType: ResearchDocType;
+  status: "pending" | "running" | "completed" | "failed" | "rejected";
+  documentId?: string;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+}
+
+export interface UserDocumentDoc {
+  title: string;
+  docType: ResearchDocType;
+  content: string;
+  sources: ResearchSource[];
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export const UpdateDocumentRequestSchema = z.object({
+  title: z.string().trim().min(1).max(150).optional(),
+  content: z.string().trim().min(1).max(50000).optional(),
+});
+
+export const SaveDocumentPayloadSchema = z.object({
+  title: z.string().trim().min(2).max(150),
+  content: z.string().trim().min(10).max(30000),
+  docType: ResearchDocTypeSchema.default("research"),
+});
+
+export const RoutineSourceSchema = z.enum([
+  "gmail",
+  "calendar",
+  "tasks",
+  "web_search",
+]);
+export type RoutineSource = z.infer<typeof RoutineSourceSchema>;
+
+export const CreateRoutinePayloadSchema = z.object({
+  title: z.string().trim().min(2).max(120),
+  prompt: z.string().trim().min(5).max(600),
+  days: z
+    .array(z.number().int().min(0).max(6))
+    .min(1)
+    .max(7)
+    .default([0, 1, 2, 3, 4]),
+  time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Must be HH:MM"),
+  tz: z.string().min(3).max(64).default("Asia/Jerusalem"),
+  allowedSources: z.array(RoutineSourceSchema).max(4).default(["web_search"]),
+  allowTaskProposals: z.boolean().default(false),
+});
+
+export const UpdateRoutineRequestSchema = z.object({
+  title: z.string().trim().min(2).max(120).optional(),
+  prompt: z.string().trim().min(5).max(600).optional(),
+  days: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+  time: z
+    .string()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+    .optional(),
+  enabled: z.boolean().optional(),
+});
+
+export interface RoutineDoc {
+  userId: string;
+  title: string;
+  prompt: string;
+  allowedSources: RoutineSource[];
+  allowTaskProposals: boolean;
+  days: number[];
+  time: string;
+  tz: string;
+  enabled: boolean;
+  nextRunAt: Timestamp;
+  lastRunAt?: Timestamp;
+  lastStatus?: "executed" | "skipped" | "failed";
+  failureCount: number;
+  createdAt: Timestamp;
+}
+
+export interface RoutineRunDoc {
+  routineId: string;
+  userId: string;
+  status: "running" | "executed" | "skipped" | "failed";
+  startedAt: Timestamp;
+  finishedAt?: Timestamp;
 }
 
 export const ChatRequestSchema = z.object({

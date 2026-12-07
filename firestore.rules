@@ -51,6 +51,23 @@ service cloud.firestore {
       match /push_subscriptions/{deviceId} {
         allow read, write: if false;
       }
+
+      // Saved research/trip documents (writes restricted to Admin SDK)
+      match /documents/{docId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
+
+      // Daily quota counters (Admin SDK only)
+      match /runtime/{docId} {
+        allow read, write: if false;
+      }
+
+      // Scheduled user routines (owner read, Admin SDK write)
+      match /routines/{routineId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
     }
 
     // Family metadata & member UID list (writes restricted to Admin SDK)
@@ -83,6 +100,14 @@ service cloud.firestore {
     }
 
     match /pending_actions/{actionId} {
+      allow read, write: if false;
+    }
+
+    match /research_jobs/{jobId} {
+      allow read, write: if false;
+    }
+
+    match /routine_runs/{runKey} {
       allow read, write: if false;
     }
   }
