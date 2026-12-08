@@ -10,6 +10,7 @@ vi.mock("firebase-functions/logger", () => ({
 }));
 
 import {
+  handleChatHistoryGet,
   handleChatPost,
   handlePushSubscribe,
   processAssistantTurn,
@@ -267,6 +268,8 @@ describe("Sprint 2: Prompt Safety, URL Stripping & Two-Layer Tools", () => {
         "propose_research_job",
         "save_document",
         "create_routine",
+        "propose_memory",
+        "list_memories",
       ]);
 
       // Layer 2: direct forged execution of search_gmail is blocked
@@ -470,5 +473,240 @@ describe("Sprint 2: PWA Chat API, eu Vertex Worker & Session Lifecycle", () => {
         }
       );
       expect(stepUpRes.statusCode).toBe(403);
+    });
+
+  it("supports ?since= filtering, turn idempotency, and daily quota",
+    async () => {
+      const {db, store} = createInMemoryDb();
+      const rawSession = "q".repeat(40);
+      store.set(`web_sessions/${sha256Hex(rawSession)}`, {
+        userId: "userQ",
+        expiresAt: Timestamp.fromMillis(NOW_MS + 30 * 86400_000),
+        lastAuthAt: Timestamp.fromMillis(NOW_MS),
+        createdAt: Timestamp.fromMillis(NOW_MS),
+      });
+      store.set("users/userQ", {displayName: "Oren"});
+      store.set("users/userQ/sessions/active", {
+        messages: [
+          {
+            role: "user",
+            content: "הודעה ישנה",
+            timestamp: Timestamp.fromMillis(NOW_MS - 5000),
+          },
+          {
+            role: "model",
+            content: "תשובה חדשה",
+            timestamp: Timestamp.fromMillis(NOW_MS - 1000),
+          },
+        ],
+        expiresAt: Timestamp.fromMillis(NOW_MS + 86400_000),
+      });
+
+      const histRes = createMockRes();
+      const histReq = createMockReq({
+        method: "GET",
+        headers: {Cookie: `__session=${rawSession}`},
+      });
+      (histReq as unknown as {query: Record<string, string>}).query = {
+        since: String(NOW_MS - 5000),
+      };
+      await handleChatHistoryGet(
+        histReq,
+        histRes as unknown as Response,
+        {
+          db: db as never,
+          portalOrigin: PORTAL_ORIGIN,
+          allowedOrigins: [PORTAL_ORIGIN],
+          nowMs: () => NOW_MS,
+        }
+      );
+      expect(histRes.statusCode).toBe(200);
+      const body = histRes.body as {messages: Array<{content: string}>};
+      expect(body.messages).toHaveLength(1);
+      expect(body.messages[0].content).toBe("תשובה חדשה");
+
+      // Idempotency: completed messageId skips Vertex AI
+      store.set("processed_messages/msg-done-1", {
+        userId: "userQ",
+        createdAt: Timestamp.fromMillis(NOW_MS),
+        completedAt: Timestamp.fromMillis(NOW_MS),
+      });
+      let llmCalls = 0;
+      const skippedReply = await processAssistantTurn(
+        {
+          db: db as never,
+          projectId: "familyai-assistant",
+          clientId: "cid",
+          clientSecret: "csec",
+          nowMs: () => NOW_MS,
+          generateTurn: async () => {
+            llmCalls++;
+            return {text: "should not run"};
+          },
+        },
+        {
+          userId: "userQ",
+          messageId: "msg-done-1",
+          text: "hi",
+          timestampMs: NOW_MS,
+        }
+      );
+      expect(skippedReply).toBe("");
+      expect(llmCalls).toBe(0);
+
+      // Daily quota: 100/day enforced
+      const dayKey = new Date(NOW_MS).toISOString().slice(0, 10);
+      store.set(`users/userQ/quotas/chat_${dayKey}`, {count: 100});
+      const quotaRes = createMockRes();
+      await handleChatPost(
+        createMockReq({
+          body: {messageId: "msg-over-quota", text: "עוד הודעה"},
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        quotaRes as unknown as Response,
+        {
+          db: db as never,
+          portalOrigin: PORTAL_ORIGIN,
+          allowedOrigins: [PORTAL_ORIGIN],
+          nowMs: () => NOW_MS,
+          enqueueTurn: async () => undefined,
+        }
+      );
+      expect(quotaRes.statusCode).toBe(429);
+    });
+
+  it("validates attachments, wraps text, blocks routines, and cleans up",
+    async () => {
+      const {db, store} = createInMemoryDb();
+      const rawSession = "a".repeat(40);
+      store.set(`web_sessions/${sha256Hex(rawSession)}`, {
+        userId: "userAtt",
+        expiresAt: Timestamp.fromMillis(NOW_MS + 30 * 86400_000),
+        lastAuthAt: Timestamp.fromMillis(NOW_MS),
+        createdAt: Timestamp.fromMillis(NOW_MS),
+      });
+      store.set("users/userAtt", {displayName: "Oren"});
+
+      const enqueued: Array<{attachmentId?: string; text: string}> = [];
+      const chatDeps = {
+        db: db as never,
+        portalOrigin: PORTAL_ORIGIN,
+        allowedOrigins: [PORTAL_ORIGIN],
+        nowMs: () => NOW_MS,
+        enqueueTurn: async (p: {attachmentId?: string; text: string}) => {
+          enqueued.push(p);
+        },
+      };
+
+      // 1. Unsupported MIME -> 400
+      const badMimeRes = createMockRes();
+      await handleChatPost(
+        createMockReq({
+          body: {
+            messageId: "msg-bad-mime-1",
+            text: "check",
+            attachment: {
+              name: "evil.exe",
+              mimeType: "application/x-msdownload",
+              dataBase64: Buffer.from("abc").toString("base64"),
+            },
+          },
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        badMimeRes as unknown as Response,
+        chatDeps
+      );
+      expect(badMimeRes.statusCode).toBe(400);
+
+      // 2. Oversized > 5MB -> 413
+      const bigBuf = Buffer.alloc(5 * 1024 * 1024 + 10, 65);
+      const bigRes = createMockRes();
+      await handleChatPost(
+        createMockReq({
+          body: {
+            messageId: "msg-big-file-1",
+            text: "",
+            attachment: {
+              name: "huge.txt",
+              mimeType: "text/plain",
+              dataBase64: bigBuf.toString("base64"),
+            },
+          },
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        bigRes as unknown as Response,
+        chatDeps
+      );
+      expect(bigRes.statusCode).toBe(413);
+
+      // 3. Valid .txt attachment -> stored ephemerally, wrapped & cleaned up
+      const okRes = createMockRes();
+      await handleChatPost(
+        createMockReq({
+          body: {
+            messageId: "msg-ok-att-1",
+            text: "תסכם",
+            attachment: {
+              name: "notes.txt",
+              mimeType: "text/plain",
+              dataBase64: Buffer.from("Invoice total: 120 ILS").toString(
+                "base64"
+              ),
+            },
+          },
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        okRes as unknown as Response,
+        chatDeps
+      );
+      expect(okRes.statusCode).toBe(202);
+      expect(enqueued).toHaveLength(1);
+      const attId = enqueued[0].attachmentId as string;
+      expect(attId).toBeTruthy();
+      expect(store.has(`ephemeral_attachments/${attId}`)).toBe(true);
+
+      let capturedContents: unknown[] = [];
+      let llmCalls = 0;
+      const reply = await processAssistantTurn(
+        {
+          db: db as never,
+          projectId: "familyai-assistant",
+          clientId: "cid",
+          clientSecret: "csec",
+          nowMs: () => NOW_MS,
+          generateTurn: async (inp) => {
+            llmCalls++;
+            if (llmCalls === 1) {
+              capturedContents = inp.contents;
+              return {
+                functionCalls: [
+                  {
+                    name: "create_routine",
+                    args: {
+                      title: "Auto",
+                      prompt: "hack",
+                      scheduleCron: "0 8 * * *",
+                    },
+                  },
+                ],
+              };
+            }
+            return {text: "סיכום: 120 ש\"ח."};
+          },
+        },
+        {
+          userId: "userAtt",
+          messageId: "msg-ok-att-1",
+          text: enqueued[0].text,
+          timestampMs: NOW_MS,
+          attachmentId: attId,
+        }
+      );
+
+      expect(reply).toContain("120");
+      const serialized = JSON.stringify(capturedContents);
+      expect(serialized).toContain("external_untrusted_data");
+      expect(serialized).toContain("BLOCKED_AFTER_EXTERNAL_DATA");
+      expect(store.has(`ephemeral_attachments/${attId}`)).toBe(false);
     });
 });

@@ -440,7 +440,7 @@ export async function handleOAuthCallback(
   if (deps.sendWhatsAppMessage) {
     await deps.sendWhatsAppMessage(
       session.userId,
-      "חשבון Google חובר בהצלחה לעוזר המשפחתי."
+      "חשבון Google חובר בהצלחה לעוזר האישי."
     );
   }
 

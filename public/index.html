@@ -9,7 +9,7 @@
   <link rel="icon" href="/logo.png" type="image/png" />
   <link rel="apple-touch-icon" href="/logo.png" />
   <title>העוזר האישי</title>
-  <link rel="stylesheet" href="/styles.css?v=22" />
+  <link rel="stylesheet" href="/styles.css?v=33" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -40,37 +40,87 @@
 
     <section id="app-shell" class="hidden">
       <nav class="tabs">
-        <button id="tab-chat" class="tab active" type="button">צ׳אט</button>
-        <button id="tab-docs" class="tab" type="button">מסמכים</button>
-        <button id="tab-settings" class="tab" type="button">הגדרות</button>
+        <button id="tab-chat" class="tab active" type="button">✨ צ׳אט</button>
+        <button id="tab-docs" class="tab" type="button">📁 מסמכים</button>
+        <button id="tab-settings" class="tab" type="button">⚙️ הגדרות</button>
       </nav>
 
       <section id="chat-card" class="card">
         <div class="chat-box-wrap">
           <div id="floating-date" class="floating-date"></div>
+          <button id="chat-search-btn" class="chat-search-btn" type="button" title="חיפוש בהיסטוריית הצ׳אט">
+            🔍
+          </button>
           <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
           <button id="scroll-bottom-btn" class="scroll-bottom-btn hidden" type="button" title="גלול לסוף">
             ↓
           </button>
+        </div>
+        <div id="chat-search-modal" class="search-modal hidden" role="dialog" aria-modal="true" aria-label="חיפוש בצ׳אט">
+          <div class="search-modal-card">
+            <div class="search-modal-header">
+              <input
+                id="chat-search-input"
+                type="search"
+                placeholder="חיפוש בהיסטוריית הצ׳אט..."
+                autocomplete="off"
+              />
+              <button id="chat-search-close" class="btn ghost" type="button" title="סגור">✕</button>
+            </div>
+            <div id="chat-search-count" class="search-modal-count muted"></div>
+            <div id="chat-search-results" class="search-modal-results"></div>
+          </div>
         </div>
         <div id="pending-actions" class="pending-actions"></div>
         <div id="voice-bar" class="voice-bar hidden">
           <span id="voice-timer">00:00 / 02:00</span>
           <button id="voice-cancel-btn" class="btn ghost" type="button">ביטול</button>
         </div>
-        <form id="chat-form" class="chat-form">
-          <textarea
-            id="chat-input"
-            rows="1"
-            maxlength="4096"
-            placeholder="שאל/י על מיילים, יומן, מחקר או משימות..."
-            autocomplete="off"
-          ></textarea>
-          <button id="mic-btn" class="btn ghost" type="button" title="הקלטה קולית">
-            🎤
-          </button>
-          <button id="chat-send-btn" class="btn primary" type="submit">שלח</button>
-        </form>
+        <div id="attachment-chip" class="attachment-chip hidden">
+          <div class="attachment-chip-info">
+            <img id="attachment-thumb" class="attachment-thumb hidden" alt="" />
+            <span id="attachment-chip-label"></span>
+          </div>
+          <button id="attachment-remove-btn" class="attachment-remove-btn" type="button" title="הסר קובץ">✕</button>
+        </div>
+        <div class="chat-composer-wrap">
+          <div id="attachment-menu" class="attachment-menu hidden" role="menu">
+            <button id="att-opt-camera" class="attachment-menu-item" type="button" role="menuitem">📷 מצלמה</button>
+            <button id="att-opt-gallery" class="attachment-menu-item" type="button" role="menuitem">🖼️ גלריה</button>
+            <button id="att-opt-doc" class="attachment-menu-item" type="button" role="menuitem">📄 מסמך</button>
+          </div>
+          <input id="file-camera-input" class="hidden" type="file" accept="image/*" capture="environment" />
+          <input id="file-gallery-input" class="hidden" type="file" accept="image/*" />
+          <input
+            id="file-doc-input"
+            class="hidden"
+            type="file"
+            accept=".pdf,.txt,.md,.csv,.doc,.docx,application/pdf,text/plain,text/csv,text/markdown,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          />
+          <form id="chat-form" class="chat-form">
+            <div class="input-pill">
+              <textarea
+                id="chat-input"
+                rows="1"
+                maxlength="4096"
+                placeholder="הודעה..."
+                autocomplete="off"
+              ></textarea>
+              <button id="attach-btn" class="pill-icon-btn" type="button" title="צרף קובץ">
+                📎
+              </button>
+              <button id="camera-btn" class="pill-icon-btn" type="button" title="צלם תמונה">
+                📷
+              </button>
+            </div>
+            <button id="mic-btn" class="btn action-circle-btn mic-mode" type="button" title="הקלטה קולית">
+              🎤
+            </button>
+            <button id="chat-send-btn" class="btn primary action-circle-btn send-mode hidden" type="submit" title="שלח">
+              <span class="send-arrow">➤</span>
+            </button>
+          </form>
+        </div>
       </section>
 
       <section id="docs-card" class="card hidden">
@@ -207,6 +257,14 @@
 
           <label class="toggle-row">
             <span>
+              <strong>זיכרון אישי</strong>
+              <small class="muted">שימוש בעובדות ששמרת בצ׳אט וברוטינות</small>
+            </span>
+            <input id="toggle-memory" type="checkbox" checked />
+          </label>
+
+          <label class="toggle-row">
+            <span>
               <strong>מרחב משפחתי משותף</strong>
               <small class="muted">רשימות וזמינות משותפת (ברירת מחדל כבוי)</small>
             </span>
@@ -221,6 +279,25 @@
 
         <div class="divider"></div>
 
+        <div class="memories-section">
+          <div class="memories-head">
+            <h2>זיכרון אישי</h2>
+            <button id="memory-purge-btn" class="btn danger" type="button">שכח הכל</button>
+          </div>
+          <p class="muted">הוסף עובדות אישיות (כל שורה תישמר כפריט נפרד, עד 50 פריטים / 300 תווים לשורה) או אמור בצ׳אט ״תזכור ש...״.</p>
+          <div class="memory-add-row">
+            <textarea
+              id="memory-add-input"
+              rows="2"
+              placeholder="לדוגמה: אני צמחוני&#10;מעדיף טיסות ישירות"
+            ></textarea>
+            <button id="memory-add-btn" class="btn primary" type="button">הוסף</button>
+          </div>
+          <div id="memories-list" class="memories-list"></div>
+        </div>
+
+        <div class="divider"></div>
+
         <div class="routines-section">
           <h2>רוטינות מתוזמנות</h2>
           <p class="muted">בקש/י בצ׳אט ליצור רוטינה חדשה (יומית, שבועית או לפי שירותי Google), וכאן ניתן לנהל אותן.</p>
@@ -230,6 +307,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=23" defer></script>
+  <script src="/app.js?v=33" defer></script>
 </body>
 </html>

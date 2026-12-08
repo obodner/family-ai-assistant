@@ -1,6 +1,6 @@
 {
-  "name": "העוזר המשפחתי — TikTak",
-  "short_name": "עוזר משפחתי",
+  "name": "עוזר אישי — TikTak",
+  "short_name": "עוזר אישי",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f6f7fb",

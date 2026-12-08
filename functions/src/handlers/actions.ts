@@ -10,6 +10,7 @@ import {
   GoogleOAuthSecret,
   PendingActionDoc,
   PendingActionTool,
+  SaveMemoryPayloadSchema,
   SessionMessage,
   UpdateEventPayloadSchema,
   UserPreferences,
@@ -17,6 +18,7 @@ import {
 import {logAction} from "../utils/auditLog.js";
 import {decryptToken, KmsClientLike} from "../utils/kms.js";
 import {sanitizeError} from "../utils/sanitize.js";
+import {saveUserMemory} from "./memories.js";
 import {
   getAllowedOrigins,
   MagicLinkDeps,
@@ -76,6 +78,10 @@ export function validateActionPayload(
   }
   if (toolName === "update_event") {
     const r = UpdateEventPayloadSchema.safeParse(raw);
+    return r.success ? (r.data as Record<string, unknown>) : null;
+  }
+  if (toolName === "save_memory") {
+    const r = SaveMemoryPayloadSchema.safeParse(raw);
     return r.success ? (r.data as Record<string, unknown>) : null;
   }
   return null;
@@ -178,6 +184,16 @@ async function executeApprovedGoogleWrite(
   toolName: PendingActionTool,
   payload: Record<string, unknown>
 ): Promise<string> {
+  if (toolName === "save_memory") {
+    const saved = await saveUserMemory(
+      deps.db,
+      userId,
+      String(payload.text || ""),
+      deps.nowMs ? deps.nowMs() : Date.now()
+    );
+    return `נשמר בזיכרון האישי: "${saved.text}".`;
+  }
+
   const userRef = deps.db.collection("users").doc(userId);
   const [prefSnap, secretSnap] = await Promise.all([
     userRef.collection("config").doc("preferences").get(),

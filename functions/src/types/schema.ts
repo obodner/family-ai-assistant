@@ -80,6 +80,7 @@ export interface UserPreferences {
   calendarLevel?: ReadActLevel;
   tasksLevel?: ReadActLevel;
   voiceEnabled?: boolean;
+  memoryEnabled?: boolean;
   familySharedEnabled: boolean;
   systemPromptCustom?: string;
 }
@@ -92,6 +93,7 @@ export const UserPreferencesSchema = z.object({
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
   voiceEnabled: z.boolean().default(true),
+  memoryEnabled: z.boolean().default(true),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
@@ -273,6 +275,7 @@ export const UpdatePreferencesRequestSchema = z.object({
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
   voiceEnabled: z.boolean().optional(),
+  memoryEnabled: z.boolean().optional(),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
@@ -282,6 +285,7 @@ export const PendingActionToolSchema = z.enum([
   "complete_task",
   "create_event",
   "update_event",
+  "save_memory",
 ]);
 export type PendingActionTool = z.infer<typeof PendingActionToolSchema>;
 
@@ -442,10 +446,43 @@ export interface RoutineRunDoc {
   finishedAt?: Timestamp;
 }
 
-export const ChatRequestSchema = z.object({
-  messageId: z.string().min(8).max(128),
-  text: z.string().trim().min(1).max(4096),
+export const ALLOWED_ATTACHMENT_MIMES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/pdf",
+  "text/plain",
+  "text/csv",
+  "text/markdown",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+] as const;
+
+export const ChatAttachmentSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+  mimeType: z.enum(ALLOWED_ATTACHMENT_MIMES),
+  dataBase64: z.string().min(1),
 });
+
+export const ChatRequestSchema = z
+  .object({
+    messageId: z.string().min(8).max(128),
+    text: z.string().trim().max(4096).optional().default(""),
+    attachment: ChatAttachmentSchema.optional(),
+  })
+  .refine((data) => data.text.length >= 1 || Boolean(data.attachment), {
+    message: "Either text or attachment is required",
+  });
+
+export interface EphemeralAttachmentDoc {
+  userId: string;
+  mimeType: string;
+  dataBase64: string;
+  chunkCount?: number;
+  byteSize: number;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+}
 
 export const GoogleSignInRequestSchema = z.object({
   idToken: z.string().min(20).max(8192),
@@ -480,5 +517,26 @@ export interface PushSubscriptionDoc {
     p256dh: string;
     auth: string;
   };
+  updatedAt: Timestamp;
+}
+
+export const MemoryTextSchema = z.string().trim().min(1).max(300);
+
+export const MemoryCreateRequestSchema = z.object({
+  text: z.string().trim().min(1).max(15000),
+});
+
+export const MemoryUpdateRequestSchema = z.object({
+  text: MemoryTextSchema,
+});
+
+export const SaveMemoryPayloadSchema = z.object({
+  text: MemoryTextSchema,
+});
+
+export interface UserMemoryDoc {
+  text: string;
+  source: "user_explicit";
+  createdAt: Timestamp;
   updatedAt: Timestamp;
 }

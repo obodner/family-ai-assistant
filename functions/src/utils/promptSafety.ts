@@ -3,12 +3,13 @@
  * cannot break out of XML delimiters, and wraps it in
  * <external_untrusted_data>.
  *
- * @param {"gmail" | "calendar" | "tasks" | "web_search"} source Data source.
+ * @param {"gmail" | "calendar" | "tasks" | "web_search" | "attachment"} source
+ *   Data source.
  * @param {unknown} data Untrusted payload from external source.
  * @return {string} Escaped XML-delimited string.
  */
 export function wrapUntrustedData(
-  source: "gmail" | "calendar" | "tasks" | "web_search",
+  source: "gmail" | "calendar" | "tasks" | "web_search" | "attachment",
   data: unknown
 ): string {
   const json = JSON.stringify(data) ?? "null";

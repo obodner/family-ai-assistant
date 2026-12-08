@@ -68,6 +68,12 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow write: if false;
       }
+
+      // Explicit user-curated personal memories (owner read, Admin SDK write)
+      match /memories/{memoryId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
     }
 
     // Family metadata & member UID list (writes restricted to Admin SDK)
@@ -108,6 +114,10 @@ service cloud.firestore {
     }
 
     match /routine_runs/{runKey} {
+      allow read, write: if false;
+    }
+
+    match /ephemeral_attachments/{attachmentId} {
       allow read, write: if false;
     }
   }

@@ -11,6 +11,22 @@
   const tabSettings = document.getElementById("tab-settings");
 
   const micBtn = document.getElementById("mic-btn");
+  const chatSendBtn = document.getElementById("chat-send-btn");
+  const attachBtn = document.getElementById("attach-btn");
+  const cameraBtn = document.getElementById("camera-btn");
+  const attachmentMenu = document.getElementById("attachment-menu");
+  const attOptCamera = document.getElementById("att-opt-camera");
+  const attOptGallery = document.getElementById("att-opt-gallery");
+  const attOptDoc = document.getElementById("att-opt-doc");
+  const fileCameraInput = document.getElementById("file-camera-input");
+  const fileGalleryInput = document.getElementById("file-gallery-input");
+  const fileDocInput = document.getElementById("file-doc-input");
+  const attachmentChip = document.getElementById("attachment-chip");
+  const attachmentThumb = document.getElementById("attachment-thumb");
+  const attachmentChipLabel = document.getElementById(
+    "attachment-chip-label"
+  );
+  const attachmentRemoveBtn = document.getElementById("attachment-remove-btn");
   const voiceBar = document.getElementById("voice-bar");
   const voiceTimerEl = document.getElementById("voice-timer");
   const voiceCancelBtn = document.getElementById("voice-cancel-btn");
@@ -35,6 +51,12 @@
   const docCancelEditBtn = document.getElementById("doc-cancel-edit-btn");
 
   const chatMessagesEl = document.getElementById("chat-messages");
+  const chatSearchBtn = document.getElementById("chat-search-btn");
+  const chatSearchModal = document.getElementById("chat-search-modal");
+  const chatSearchInput = document.getElementById("chat-search-input");
+  const chatSearchClose = document.getElementById("chat-search-close");
+  const chatSearchCount = document.getElementById("chat-search-count");
+  const chatSearchResults = document.getElementById("chat-search-results");
   const floatingDateEl = document.getElementById("floating-date");
   const scrollBottomBtn = document.getElementById("scroll-bottom-btn");
   const pendingActionsEl = document.getElementById("pending-actions");
@@ -66,19 +88,30 @@
   const upgradeCalLink = document.getElementById("upgrade-cal-link");
   const upgradeTasksLink = document.getElementById("upgrade-tasks-link");
   const toggleVoice = document.getElementById("toggle-voice");
+  const toggleMemory = document.getElementById("toggle-memory");
   const toggleFamily = document.getElementById("toggle-family");
   const prefsFeedbackEl = document.getElementById("prefs-feedback");
   const routinesListEl = document.getElementById("routines-list");
+  const memoryAddInput = document.getElementById("memory-add-input");
+  const memoryAddBtn = document.getElementById("memory-add-btn");
+  const memoryPurgeBtn = document.getElementById("memory-purge-btn");
+  const memoriesListEl = document.getElementById("memories-list");
 
   let pendingToken = "";
   let isGoogleConnected = false;
   let pollTimer = null;
+  let pollGeneration = 0;
+  let pollAbortController = null;
+  let historyLoadInFlight = null;
+  let lastVisibilityLoadMs = 0;
+  let lastServerTimestampMs = 0;
   let scrollFadeTimer = null;
   let prefsFeedbackTimer = null;
   let bannerTimer = null;
   let bannerHideTimer = null;
   let lastRenderedDateKey = "";
   let lastInputWasVoice = false;
+  let allChatMessages = [];
 
   function showPrefsFeedback(message, isError) {
     prefsFeedbackEl.textContent = message;
@@ -130,8 +163,27 @@
     }
   }
 
-  function appendBubble(role, content, timestampMs, kind) {
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+
+  function appendBubble(role, content, timestampMs, kind, trackMsg = true) {
     const ts = timestampMs || Date.now();
+    if (trackMsg) {
+      allChatMessages.push({role, content: content || "", timestampMs: ts, kind});
+    }
+    const msgIdx = allChatMessages.length - 1;
     const dateKey = toDateKey(ts);
     const dateLabel = formatDateLabel(ts);
     if (dateKey !== lastRenderedDateKey) {
@@ -146,10 +198,14 @@
     }
 
     const bubble = document.createElement("div");
-    bubble.className = `msg-bubble ${role === "user" ? "user" : "model"}`;
+    const isRoutine = kind === "routine" && role === "model";
+    bubble.className = `msg-bubble ${role === "user" ? "user" : "model"}${
+      isRoutine ? " routine" : ""
+    }`;
     bubble.dataset.dateLabel = dateLabel;
+    bubble.dataset.msgIdx = String(msgIdx);
 
-    if (kind === "routine" && role === "model") {
+    if (isRoutine) {
       const tag = document.createElement("div");
       tag.className = "routine-tag";
       tag.textContent = "רוטינה מתוזמנת";
@@ -165,6 +221,43 @@
     timeEl.className = "msg-time";
     timeEl.textContent = formatTimeLabel(ts);
     bubble.appendChild(timeEl);
+
+    let pressTimer = null;
+    let startX = 0;
+    let startY = 0;
+    const cancelLongPress = () => {
+      if (pressTimer) {
+        clearTimeout(pressTimer);
+        pressTimer = null;
+      }
+    };
+    bubble.addEventListener("pointerdown", (ev) => {
+      if (ev.button && ev.button !== 0) return;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      cancelLongPress();
+      pressTimer = setTimeout(async () => {
+        pressTimer = null;
+        try {
+          await copyTextToClipboard(content || "");
+          if (navigator.vibrate) navigator.vibrate(25);
+          showBanner("הטקסט הועתק.", false);
+        } catch (_err) {
+          showBanner("לא ניתן להעתיק טקסט.", true);
+        }
+      }, 550);
+    });
+    bubble.addEventListener("pointermove", (ev) => {
+      if (!pressTimer) return;
+      if (
+        Math.abs(ev.clientX - startX) > 10 ||
+        Math.abs(ev.clientY - startY) > 10
+      ) {
+        cancelLongPress();
+      }
+    });
+    bubble.addEventListener("pointerup", cancelLongPress);
+    bubble.addEventListener("pointercancel", cancelLongPress);
 
     chatMessagesEl.appendChild(bubble);
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
@@ -195,10 +288,153 @@
   function renderMessages(messages) {
     chatMessagesEl.textContent = "";
     lastRenderedDateKey = "";
+    allChatMessages = [];
     for (const msg of messages) {
-      appendBubble(msg.role, msg.content, msg.timestampMs, msg.kind);
+      appendBubble(msg.role, msg.content, msg.timestampMs, msg.kind, true);
     }
   }
+
+  function renderHighlightedSnippet(container, text, query) {
+    const lowerText = text.toLowerCase();
+    const lowerQ = query.toLowerCase();
+    const matchIdx = lowerQ ? lowerText.indexOf(lowerQ) : -1;
+    let snippet = text;
+    let offset = 0;
+    if (matchIdx > 45) {
+      offset = matchIdx - 35;
+      snippet = "..." + text.slice(offset);
+    }
+    if (snippet.length > 160) {
+      snippet = snippet.slice(0, 160) + "...";
+    }
+    if (!lowerQ) {
+      container.textContent = snippet;
+      return;
+    }
+    const lowerSnip = snippet.toLowerCase();
+    let pos = 0;
+    while (pos < snippet.length) {
+      const idx = lowerSnip.indexOf(lowerQ, pos);
+      if (idx === -1) {
+        container.appendChild(document.createTextNode(snippet.slice(pos)));
+        break;
+      }
+      if (idx > pos) {
+        container.appendChild(
+          document.createTextNode(snippet.slice(pos, idx))
+        );
+      }
+      const mark = document.createElement("mark");
+      mark.textContent = snippet.slice(idx, idx + query.length);
+      container.appendChild(mark);
+      pos = idx + query.length;
+    }
+  }
+
+  function closeSearchModal() {
+    if (chatSearchModal) chatSearchModal.classList.add("hidden");
+  }
+
+  function renderSearchResults(rawQuery) {
+    if (!chatSearchResults || !chatSearchCount) return;
+    chatSearchResults.textContent = "";
+    const q = (rawQuery || "").trim();
+    const lowerQ = q.toLowerCase();
+
+    const matches = [];
+    for (let i = allChatMessages.length - 1; i >= 0; i--) {
+      const m = allChatMessages[i];
+      if (!q || (m.content || "").toLowerCase().includes(lowerQ)) {
+        matches.push({idx: i, msg: m});
+      }
+    }
+
+    chatSearchCount.textContent = q ?
+      `נמצאו ${matches.length} תוצאות` :
+      `סה״כ ${matches.length} הודעות בהיסטוריה`;
+
+    if (matches.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.padding = "0.75rem";
+      empty.textContent = "לא נמצאו הודעות תואמות.";
+      chatSearchResults.appendChild(empty);
+      return;
+    }
+
+    for (const item of matches) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "search-result-item";
+
+      const meta = document.createElement("div");
+      meta.className = "search-result-meta";
+      const roleSpan = document.createElement("span");
+      roleSpan.textContent =
+        item.msg.role === "user" ?
+          "את/ה" :
+          item.msg.kind === "routine" ?
+            "רוטינה מתוזמנת" :
+            "העוזר";
+      const timeSpan = document.createElement("span");
+      timeSpan.textContent = `${formatDateLabel(item.msg.timestampMs)} · ${formatTimeLabel(item.msg.timestampMs)}`;
+      meta.appendChild(roleSpan);
+      meta.appendChild(timeSpan);
+      btn.appendChild(meta);
+
+      const snip = document.createElement("div");
+      snip.className = "search-result-snippet";
+      renderHighlightedSnippet(snip, item.msg.content || "", q);
+      btn.appendChild(snip);
+
+      btn.addEventListener("click", () => {
+        closeSearchModal();
+        const target = chatMessagesEl.querySelector(
+          `[data-msg-idx="${item.idx}"]`
+        );
+        if (target) {
+          target.scrollIntoView({behavior: "smooth", block: "center"});
+          target.classList.add("search-highlight");
+          setTimeout(() => {
+            target.classList.remove("search-highlight");
+          }, 2000);
+        }
+      });
+
+      chatSearchResults.appendChild(btn);
+    }
+  }
+
+  if (chatSearchBtn) {
+    chatSearchBtn.addEventListener("click", () => {
+      if (!chatSearchModal) return;
+      chatSearchModal.classList.remove("hidden");
+      renderSearchResults(chatSearchInput ? chatSearchInput.value : "");
+      if (chatSearchInput) chatSearchInput.focus();
+    });
+  }
+  if (chatSearchClose) {
+    chatSearchClose.addEventListener("click", closeSearchModal);
+  }
+  if (chatSearchModal) {
+    chatSearchModal.addEventListener("click", (ev) => {
+      if (ev.target === chatSearchModal) closeSearchModal();
+    });
+  }
+  if (chatSearchInput) {
+    chatSearchInput.addEventListener("input", () => {
+      renderSearchResults(chatSearchInput.value);
+    });
+  }
+  document.addEventListener("keydown", (ev) => {
+    if (
+      ev.key === "Escape" &&
+      chatSearchModal &&
+      !chatSearchModal.classList.contains("hidden")
+    ) {
+      closeSearchModal();
+    }
+  });
 
   function updateScrollBottomVisibility() {
     if (!scrollBottomBtn) return;
@@ -281,6 +517,9 @@
     }
     if (p.location) lines.push(`מיקום: ${p.location}`);
     if (p.notes) lines.push(`הערות: ${p.notes}`);
+    if (act.toolName === "save_memory" && p.text) {
+      lines.push(`לשמור בזיכרון: ${p.text}`);
+    }
     return lines.join("\n");
   }
 
@@ -397,6 +636,7 @@
         complete_task: "אישור סיום משימה",
         create_event: "אישור יצירת אירוע ביומן",
         update_event: "אישור עדכון אירוע ביומן",
+        save_memory: "שמירה בזיכרון האישי",
       };
       title.textContent = labels[act.toolName] || "אישור פעולה";
       card.appendChild(title);
@@ -462,56 +702,112 @@
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   }
 
+  function stopReplyPolling() {
+    pollGeneration++;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (pollAbortController) {
+      pollAbortController.abort();
+      pollAbortController = null;
+    }
+  }
+
   function startReplyPolling(expectedMinLen, isVoice = false) {
     showTempAckBubble(isVoice);
-    if (pollTimer) clearInterval(pollTimer);
+    stopReplyPolling();
+    const gen = pollGeneration;
+    const controller = new AbortController();
+    pollAbortController = controller;
     let attempts = 0;
-    pollTimer = setInterval(async () => {
+
+    async function pollStep() {
+      if (gen !== pollGeneration) return;
       attempts++;
-      const r = await fetch("/assistant/api/chat", {
-        credentials: "same-origin",
-        cache: "no-store",
-      });
-      if (r.ok) {
-        const d = await r.json();
-        const msgs = d.messages || [];
-        const last = msgs[msgs.length - 1];
-        if (msgs.length >= expectedMinLen && last && last.role === "model") {
-          renderMessages(msgs);
-          renderPendingActions(
-            d.pendingActions || [],
-            d.pendingResearchJobs || []
-          );
-          clearInterval(pollTimer);
-          pollTimer = null;
-          return;
+      try {
+        const sinceQuery =
+          lastServerTimestampMs > 0 ? `?since=${lastServerTimestampMs}` : "";
+        const r = await fetch(`/assistant/api/chat${sinceQuery}`, {
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (gen !== pollGeneration) return;
+        if (r.ok) {
+          const d = await r.json();
+          const newMsgs = d.messages || [];
+          for (const m of newMsgs) {
+            if ((m.timestampMs || 0) > lastServerTimestampMs) {
+              lastServerTimestampMs = m.timestampMs;
+            }
+          }
+          const modelMsgs = newMsgs.filter((m) => m.role === "model");
+          if (modelMsgs.length > 0) {
+            const oldAck = chatMessagesEl.querySelector(".ack-badge");
+            if (oldAck) oldAck.remove();
+            for (const m of modelMsgs) {
+              appendBubble(m.role, m.content, m.timestampMs, m.kind);
+            }
+            renderPendingActions(
+              d.pendingActions || [],
+              d.pendingResearchJobs || []
+            );
+            stopReplyPolling();
+            return;
+          }
         }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
       }
-      if (attempts >= 60) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+      if (gen !== pollGeneration) return;
+      if (attempts >= 90) {
+        const oldAck = chatMessagesEl.querySelector(".ack-badge");
+        if (oldAck) oldAck.remove();
+        stopReplyPolling();
+        showBanner("לא התקבלה תשובה מהעוזר בזמן. נסה/י לשלוח שוב.", true);
+        return;
       }
-    }, 2000);
+      pollTimer = setTimeout(pollStep, 2000);
+    }
+
+    pollTimer = setTimeout(pollStep, 2000);
   }
 
   async function loadChatHistory() {
-    const res = await fetch("/assistant/api/chat", {
-      credentials: "same-origin",
-      cache: "no-store",
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const msgs = data.messages || [];
-      renderMessages(msgs);
-      renderPendingActions(
-        data.pendingActions || [],
-        data.pendingResearchJobs || []
-      );
-      const last = msgs[msgs.length - 1];
-      if (last && last.role === "user") {
-        startReplyPolling(msgs.length + 1);
-      }
+    if (historyLoadInFlight) {
+      return historyLoadInFlight;
     }
+    historyLoadInFlight = (async () => {
+      try {
+        const res = await fetch("/assistant/api/chat", {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const msgs = data.messages || [];
+          renderMessages(msgs);
+          lastServerTimestampMs = msgs.reduce(
+            (max, m) => Math.max(max, m.timestampMs || 0),
+            0
+          );
+          renderPendingActions(
+            data.pendingActions || [],
+            data.pendingResearchJobs || []
+          );
+          const last = msgs[msgs.length - 1];
+          if (last && last.role === "user") {
+            startReplyPolling(msgs.length + 1);
+          } else {
+            stopReplyPolling();
+          }
+        }
+      } finally {
+        historyLoadInFlight = null;
+      }
+    })();
+    return historyLoadInFlight;
   }
 
   async function initGoogleSignIn() {
@@ -634,6 +930,9 @@
     if (toggleVoice) {
       toggleVoice.checked = data.preferences.voiceEnabled !== false;
     }
+    if (toggleMemory) {
+      toggleMemory.checked = data.preferences.memoryEnabled !== false;
+    }
     toggleFamily.checked = Boolean(data.preferences.familySharedEnabled);
 
     upgradeCalLink.classList.toggle("hidden", gl.calendar === "act");
@@ -709,6 +1008,118 @@
     }
   }
 
+  async function loadMemories() {
+    if (!memoriesListEl) return;
+    const res = await fetch("/assistant/api/memories", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const items = data.memories || [];
+    memoriesListEl.textContent = "";
+    if (items.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "עדיין לא נשמרו פריטים בזיכרון האישי.";
+      memoriesListEl.appendChild(p);
+      return;
+    }
+    for (const mem of items) {
+      const row = document.createElement("div");
+      row.className = "memory-item";
+
+      const txt = document.createElement("span");
+      txt.className = "memory-item-text";
+      txt.textContent = mem.text;
+      row.appendChild(txt);
+
+      const actions = document.createElement("div");
+      actions.className = "actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn ghost";
+      editBtn.textContent = "ערוך";
+      editBtn.addEventListener("click", async () => {
+        const next = window.prompt("עריכת זיכרון אישי:", mem.text);
+        if (next === null) return;
+        const trimmed = next.trim();
+        if (!trimmed) return;
+        const r = await fetch(
+          `/assistant/api/memories/${encodeURIComponent(mem.memoryId)}`,
+          {
+            method: "PATCH",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({text: trimmed}),
+          }
+        );
+        if (r.ok) {
+          showPrefsFeedback("הזיכרון עודכן.", false);
+          await loadMemories();
+        } else {
+          showPrefsFeedback("עדכון הזיכרון נכשל (אורך/תוכן לא תקין).", true);
+        }
+      });
+      actions.appendChild(editBtn);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn danger";
+      delBtn.textContent = "מחק";
+      delBtn.addEventListener("click", async () => {
+        const r = await fetch(
+          `/assistant/api/memories/${encodeURIComponent(mem.memoryId)}`,
+          {method: "DELETE", credentials: "same-origin"}
+        );
+        if (r.ok) {
+          showPrefsFeedback("הזיכרון נמחק.", false);
+          await loadMemories();
+        }
+      });
+      actions.appendChild(delBtn);
+
+      row.appendChild(actions);
+      memoriesListEl.appendChild(row);
+    }
+  }
+
+  if (memoryAddBtn) {
+    memoryAddBtn.addEventListener("click", async () => {
+      const raw = (memoryAddInput?.value || "").trim();
+      if (!raw) return;
+      memoryAddBtn.disabled = true;
+      const r = await fetch("/assistant/api/memories", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({text: raw}),
+      });
+      memoryAddBtn.disabled = false;
+      if (r.ok) {
+        if (memoryAddInput) memoryAddInput.value = "";
+        showPrefsFeedback("נשמר בזיכרון האישי.", false);
+        await loadMemories();
+      } else {
+        showPrefsFeedback("שמירה נכשלה (מקסימום 50 פריטים / 300 תווים, ללא סיסמאות).", true);
+      }
+    });
+  }
+
+  if (memoryPurgeBtn) {
+    memoryPurgeBtn.addEventListener("click", async () => {
+      const r = await fetch("/assistant/api/memories", {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      if (r.ok) {
+        showPrefsFeedback("כל הזיכרון האישי נמחק.", false);
+        await loadMemories();
+      }
+    });
+  }
+
   async function loadRoutines() {
     if (!routinesListEl) return;
     const res = await fetch("/assistant/api/routines", {
@@ -763,6 +1174,7 @@
           body: JSON.stringify({enabled: !r.enabled}),
         });
         await loadRoutines();
+    await loadMemories();
       });
 
       const editBtn = document.createElement("button");
@@ -781,6 +1193,7 @@
           body: JSON.stringify({time: nextTime.trim()}),
         });
         await loadRoutines();
+    await loadMemories();
       });
 
       const runBtn = document.createElement("button");
@@ -805,6 +1218,7 @@
           {method: "DELETE", credentials: "same-origin"}
         );
         await loadRoutines();
+    await loadMemories();
       });
 
       btns.appendChild(toggleBtn);
@@ -845,6 +1259,7 @@
     chatCard.classList.add("hidden");
     docsCard.classList.add("hidden");
     await loadRoutines();
+    await loadMemories();
   });
 
   docBackBtn.addEventListener("click", async () => {
@@ -1037,10 +1452,20 @@
 
         if (r.ok) {
           const data = await r.json();
-          chatInput.value = data.transcript || "";
-          lastInputWasVoice = true;
-          autoResizeChatInput();
-          chatInput.focus();
+          const transcript = (data.transcript || "").trim();
+          if (transcript) {
+            chatInput.value = transcript;
+            lastInputWasVoice = true;
+            autoResizeChatInput();
+            updateComposerState();
+            if (chatForm.requestSubmit) {
+              chatForm.requestSubmit();
+            } else {
+              chatForm.dispatchEvent(new Event("submit", {cancelable: true}));
+            }
+          } else {
+            showBanner("לא זוהה דיבור בהקלטה.", true);
+          }
         } else {
           showBanner("התמלול נכשל או חרגת מהמכסה היומית.", true);
         }
@@ -1061,33 +1486,277 @@
     }
   });
 
+  const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_ATTACHMENT_MIMES = new Set([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "application/pdf",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ]);
+  let stagedAttachment = null;
+
+  function updateComposerState() {
+    const isActive =
+      (chatInput.value || "").trim().length > 0 || Boolean(stagedAttachment);
+    micBtn.classList.toggle("hidden", isActive);
+    chatSendBtn.classList.toggle("hidden", !isActive);
+    cameraBtn.classList.toggle("hidden", isActive);
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function inferMimeType(file) {
+    if (file.type && ALLOWED_ATTACHMENT_MIMES.has(file.type)) {
+      return file.type;
+    }
+    const lower = (file.name || "").toLowerCase();
+    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+    if (lower.endsWith(".png")) return "image/png";
+    if (lower.endsWith(".webp")) return "image/webp";
+    if (lower.endsWith(".pdf")) return "application/pdf";
+    if (lower.endsWith(".txt")) return "text/plain";
+    if (lower.endsWith(".csv")) return "text/csv";
+    if (lower.endsWith(".md")) return "text/markdown";
+    if (lower.endsWith(".doc")) return "application/msword";
+    if (lower.endsWith(".docx")) {
+      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    }
+    return file.type || "";
+  }
+
+  function clearStagedAttachment() {
+    stagedAttachment = null;
+    attachmentThumb.src = "";
+    attachmentThumb.classList.add("hidden");
+    attachmentChipLabel.textContent = "";
+    attachmentChip.classList.add("hidden");
+    updateComposerState();
+  }
+
+  function compressImageToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const maxDim = 1280;
+        let {width, height} = img;
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("canvas"));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", 0.82));
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error("img"));
+      };
+      img.src = url;
+    });
+  }
+
+  async function stageAttachmentFile(file) {
+    if (!file) return;
+    const mimeType = inferMimeType(file);
+    const isImage =
+      mimeType.startsWith("image/") ||
+      (file.type && file.type.startsWith("image/"));
+
+    if (!isImage && file.size > MAX_ATTACHMENT_BYTES) {
+      showBanner("הקובץ גדול מדי (מקסימום 5MB).", true);
+      return;
+    }
+    if (!isImage && !ALLOWED_ATTACHMENT_MIMES.has(mimeType)) {
+      showBanner("סוג קובץ זה אינו נתמך.", true);
+      return;
+    }
+
+    if (isImage) {
+      try {
+        const dataUrl = await compressImageToDataUrl(file);
+        const commaIdx = dataUrl.indexOf(",");
+        const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
+        const approxBytes = Math.round((dataBase64.length * 3) / 4);
+        if (!dataBase64 || approxBytes > MAX_ATTACHMENT_BYTES) {
+          showBanner("התמונה גדולה מדי (מקסימום 5MB).", true);
+          return;
+        }
+        stagedAttachment = {
+          name: file.name || "photo.jpg",
+          mimeType: "image/jpeg",
+          dataBase64,
+          byteSize: approxBytes,
+        };
+        attachmentThumb.src = dataUrl;
+        attachmentThumb.classList.remove("hidden");
+        attachmentChipLabel.textContent = "תמונה מצורפת";
+        attachmentChip.classList.remove("hidden");
+        updateComposerState();
+        return;
+      } catch (_err) {
+        if (!ALLOWED_ATTACHMENT_MIMES.has(mimeType)) {
+          showBanner("סוג תמונה זה אינו נתמך.", true);
+          return;
+        }
+      }
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      const dataBase64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : "";
+      if (!dataBase64) {
+        showBanner("קריאת הקובץ נכשלה.", true);
+        return;
+      }
+      stagedAttachment = {
+        name: file.name || "attachment",
+        mimeType,
+        dataBase64,
+        byteSize: file.size,
+      };
+      if (mimeType.startsWith("image/")) {
+        attachmentThumb.src = result;
+        attachmentThumb.classList.remove("hidden");
+        attachmentChipLabel.textContent = "תמונה מצורפת";
+      } else {
+        attachmentThumb.src = "";
+        attachmentThumb.classList.add("hidden");
+        attachmentChipLabel.textContent = `📄 ${stagedAttachment.name} (${formatBytes(file.size)})`;
+      }
+      attachmentChip.classList.remove("hidden");
+      updateComposerState();
+    };
+    reader.onerror = () => {
+      showBanner("קריאת הקובץ נכשלה.", true);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  cameraBtn.addEventListener("click", () => {
+    attachmentMenu.classList.add("hidden");
+    fileCameraInput.click();
+  });
+
+  attachBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    attachmentMenu.classList.toggle("hidden");
+  });
+
+  attOptCamera.addEventListener("click", () => {
+    attachmentMenu.classList.add("hidden");
+    fileCameraInput.click();
+  });
+
+  attOptGallery.addEventListener("click", () => {
+    attachmentMenu.classList.add("hidden");
+    fileGalleryInput.click();
+  });
+
+  attOptDoc.addEventListener("click", () => {
+    attachmentMenu.classList.add("hidden");
+    fileDocInput.click();
+  });
+
+  [fileCameraInput, fileGalleryInput, fileDocInput].forEach((inputEl) => {
+    inputEl.addEventListener("change", (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      ev.target.value = "";
+      stageAttachmentFile(file);
+    });
+  });
+
+  attachmentRemoveBtn.addEventListener("click", clearStagedAttachment);
+
+  document.addEventListener("click", (ev) => {
+    if (
+      !attachmentMenu.classList.contains("hidden") &&
+      !attachmentMenu.contains(ev.target) &&
+      ev.target !== attachBtn
+    ) {
+      attachmentMenu.classList.add("hidden");
+    }
+  });
+
   function autoResizeChatInput() {
     chatInput.style.height = "auto";
     chatInput.style.height = `${Math.min(chatInput.scrollHeight, 100)}px`;
   }
 
-  chatInput.addEventListener("input", autoResizeChatInput);
+  chatInput.addEventListener("input", () => {
+    autoResizeChatInput();
+    updateComposerState();
+  });
+
+  updateComposerState();
 
   chatForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = (chatInput.value || "").trim();
-    if (!text) return;
+    if (!text && !stagedAttachment) return;
 
     const messageId = crypto.randomUUID();
     const usedVoice = lastInputWasVoice;
+    const attachmentToSend = stagedAttachment;
     lastInputWasVoice = false;
     chatInput.value = "";
+    clearStagedAttachment();
     autoResizeChatInput();
+    updateComposerState();
     chatInput.blur();
+
+    const displayUserText = attachmentToSend ?
+      text ?
+        `[קובץ מצורף] ${text}` :
+        "[קובץ מצורף]" :
+      text;
     const prevCount = chatMessagesEl.querySelectorAll(".msg-bubble").length;
-    appendBubble("user", text, Date.now());
+    appendBubble("user", displayUserText, Date.now());
     showTempAckBubble(usedVoice);
+
+    const payload = {
+      messageId,
+      text,
+      ...(attachmentToSend ?
+        {
+          attachment: {
+            name: attachmentToSend.name,
+            mimeType: attachmentToSend.mimeType,
+            dataBase64: attachmentToSend.dataBase64,
+          },
+        } :
+        {}),
+    };
 
     const res = await fetch("/assistant/api/chat", {
       method: "POST",
       credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({messageId, text}),
+      body: JSON.stringify(payload),
     });
 
     if (!res.ok) {
@@ -1188,6 +1857,7 @@
         calendarLevel: levelCalendar.value,
         tasksLevel: levelTasks.value,
         voiceEnabled: toggleVoice ? toggleVoice.checked : true,
+        memoryEnabled: toggleMemory ? toggleMemory.checked : true,
         familySharedEnabled: toggleFamily.checked,
       }),
     });
@@ -1272,6 +1942,9 @@
       appShell &&
       !appShell.classList.contains("hidden")
     ) {
+      const now = Date.now();
+      if (now - lastVisibilityLoadMs < 1500) return;
+      lastVisibilityLoadMs = now;
       loadChatHistory();
     }
   });

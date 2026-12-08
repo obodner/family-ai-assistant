@@ -9,6 +9,7 @@ import {
   PendingActionTool,
   ProposeResearchPayloadSchema,
   SaveDocumentPayloadSchema,
+  SaveMemoryPayloadSchema,
   UserDocumentDoc,
   UserPreferences,
 } from "../types/schema.js";
@@ -18,6 +19,11 @@ import {
 } from "../handlers/actions.js";
 import {createPendingResearchJob} from "../handlers/research.js";
 import {createUserRoutine} from "../handlers/routines.js";
+import {
+  containsSensitiveSecret,
+  listUserMemories,
+  MAX_USER_MEMORIES,
+} from "../handlers/memories.js";
 import {logAction} from "../utils/auditLog.js";
 import {decryptToken, KmsClientLike} from "../utils/kms.js";
 import {stripAllUrls, wrapUntrustedData} from "../utils/promptSafety.js";
@@ -270,6 +276,32 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       required: ["title", "prompt", "days", "time"],
     },
   },
+  propose_memory: {
+    name: "propose_memory",
+    description:
+      "Propose saving an explicit personal fact or preference requested by " +
+      "the user (e.g. 'תזכור ש...'). Creates a confirmation card; never " +
+      "saves silently. Do not pass secrets, passwords, or card numbers.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        text: {
+          type: Type.STRING,
+          description: "Concise personal fact or preference (1-300 chars)",
+        },
+      },
+      required: ["text"],
+    },
+  },
+  list_memories: {
+    name: "list_memories",
+    description:
+      "List all explicit personal memories currently saved by the user.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
 };
 
 const TOOL_REQUIREMENTS: Record<
@@ -369,6 +401,9 @@ export function getBoundTools(
     TOOL_DECLARATIONS.propose_research_job,
     TOOL_DECLARATIONS.save_document,
     TOOL_DECLARATIONS.create_routine,
+    ...(prefs.memoryEnabled !== false ?
+      [TOOL_DECLARATIONS.propose_memory, TOOL_DECLARATIONS.list_memories] :
+      []),
   ];
   if (!secret || secret.needsReconnect) {
     return bound;
@@ -505,6 +540,48 @@ export async function executeWorkspaceTool(
       status: "saved",
       docId,
       message: "Saved to the user's in-app Documents (מסמכים) tab.",
+    });
+  }
+
+  if (toolName === "list_memories") {
+    const items = await listUserMemories(deps.db, userId);
+    return JSON.stringify({memories: items.map((m) => m.text)});
+  }
+
+  if (toolName === "propose_memory") {
+    if (deps.blockRoutineCreation) {
+      logAction("tool.blocked", {
+        userId,
+        toolName,
+        reason: "external_untrusted_data_in_turn",
+      }, "warn");
+      return JSON.stringify({error: "BLOCKED_AFTER_EXTERNAL_DATA"});
+    }
+    const parsed = SaveMemoryPayloadSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    if (containsSensitiveSecret(parsed.data.text)) {
+      return JSON.stringify({error: "SECRET_BLOCKED"});
+    }
+    const existing = await listUserMemories(deps.db, userId);
+    if (existing.length >= MAX_USER_MEMORIES) {
+      return JSON.stringify({error: "MAX_MEMORIES_REACHED"});
+    }
+    const actionId = await createPendingAction(
+      deps.db,
+      userId,
+      "save_memory",
+      parsed.data
+    );
+    if (!actionId) {
+      return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
+    }
+    logAction("memory.proposed", {userId, actionId});
+    return JSON.stringify({
+      status: "awaiting_user_approval",
+      actionId,
+      message: "Memory proposal created. User must confirm.",
     });
   }
 

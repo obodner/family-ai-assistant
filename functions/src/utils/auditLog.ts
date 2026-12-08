@@ -23,7 +23,9 @@ export type AuditEvent =
   | "chat.message.enqueued"
   | "chat.message.duplicate"
   | "chat.message.rate_limited"
+  | "chat.message.daily_limit"
   | "llm.turn.completed"
+  | "llm.turn.duplicate_skipped"
   | "tool.executed"
   | "tool.blocked"
   | "action.proposed"
@@ -45,7 +47,11 @@ export type AuditEvent =
   | "routine.skipped"
   | "routine.failed"
   | "push.subscribed"
-  | "push.sent";
+  | "push.sent"
+  | "memory.proposed"
+  | "memory.saved"
+  | "memory.deleted"
+  | "memory.purged_all";
 
 export interface AuditMetadata {
   userId?: string;
@@ -54,9 +60,12 @@ export interface AuditMetadata {
   jobId?: string;
   docId?: string;
   routineId?: string;
+  memoryId?: string;
   runKey?: string;
   durationSec?: number;
   byteSize?: number;
+  hasAttachment?: boolean;
+  mimeType?: string;
   routingMode?: string;
   statusCode?: number;
   reason?: string;

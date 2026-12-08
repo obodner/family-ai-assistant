@@ -1,11 +1,14 @@
+import * as crypto from "crypto";
 import {FunctionDeclaration, GoogleGenAI} from "@google/genai";
 import {Firestore, Timestamp} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import {Request} from "firebase-functions/v2/https";
 import {Response} from "express";
+import * as mammoth from "mammoth";
 import {sendNotification, setVapidDetails} from "web-push";
 import {
   ChatRequestSchema,
+  EphemeralAttachmentDoc,
   GoogleOAuthSecret,
   ProcessedMessageDoc,
   PushSubscribeRequestSchema,
@@ -21,9 +24,10 @@ import {
   WorkspaceToolDeps,
 } from "../tools/workspaceTools.js";
 import {listOpenPendingActions} from "./actions.js";
+import {buildUserMemoryPromptBlock, listUserMemories} from "./memories.js";
 import {listOpenResearchJobs} from "./research.js";
 import {logAction} from "../utils/auditLog.js";
-import {stripAllUrls} from "../utils/promptSafety.js";
+import {stripAllUrls, wrapUntrustedData} from "../utils/promptSafety.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
   getAllowedOrigins,
@@ -34,11 +38,18 @@ import {
 
 const CHAT_RATE_LIMIT_MAX = 20;
 const CHAT_RATE_WINDOW_MS = 60 * 1000;
+const DAILY_CHAT_LIMIT_MAX = 100;
 const PROCESSED_MSG_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_HISTORY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const TURN_LOCK_TTL_MS = 300 * 1000;
 const MAX_TOOL_ITERATIONS = 5;
 const MAX_STORED_MESSAGES = 100;
+const MAX_CONTEXT_MESSAGES = 12;
+const MAX_OUTPUT_TOKENS = 2048;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const ATTACHMENT_CHUNK_CHARS = 700_000;
+const MAX_ATTACHMENT_TEXT_CHARS = 15000;
+const EPHEMERAL_ATTACHMENT_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_VERTEX_LOCATION = "eu";
 const DEFAULT_VERTEX_MODEL = "gemini-4-hydrogen";
 
@@ -47,6 +58,7 @@ export interface TurnTaskPayload {
   messageId: string;
   text: string;
   timestampMs: number;
+  attachmentId?: string;
 }
 
 export interface ChatDeps extends MagicLinkDeps {
@@ -130,14 +142,45 @@ export async function handleChatPost(
     return;
   }
 
-  const {messageId, text} = parsed.data;
+  const {messageId, text, attachment} = parsed.data;
+  let attachmentBytes = 0;
+  if (attachment) {
+    const rawBuf = Buffer.from(attachment.dataBase64, "base64");
+    attachmentBytes = rawBuf.byteLength;
+    if (attachmentBytes === 0) {
+      res.status(400).json({error: "Bad Request"});
+      return;
+    }
+    if (attachmentBytes > MAX_ATTACHMENT_BYTES) {
+      res.status(413).json({error: "Payload Too Large"});
+      return;
+    }
+  }
+
   const msgRef = deps.db.collection("processed_messages").doc(messageId);
+  const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+  const quotaRef = deps.db
+    .collection("users")
+    .doc(session.userId)
+    .collection("quotas")
+    .doc(`chat_${dayKey}`);
 
   let isDuplicate = false;
+  let dailyExceeded = false;
   await deps.db.runTransaction(async (tx) => {
-    const snap = await tx.get(msgRef);
+    const [snap, quotaSnap] = await Promise.all([
+      tx.get(msgRef),
+      tx.get(quotaRef),
+    ]);
     if (snap.exists) {
       isDuplicate = true;
+      return;
+    }
+    const currentCount = quotaSnap.exists ?
+      ((quotaSnap.data()?.count as number | undefined) ?? 0) :
+      0;
+    if (currentCount >= DAILY_CHAT_LIMIT_MAX) {
+      dailyExceeded = true;
       return;
     }
     const docData: ProcessedMessageDoc = {
@@ -146,7 +189,21 @@ export async function handleChatPost(
       expiresAt: Timestamp.fromMillis(nowMs + PROCESSED_MSG_TTL_MS),
     };
     tx.set(msgRef, docData);
+    tx.set(
+      quotaRef,
+      {
+        count: currentCount + 1,
+        updatedAt: Timestamp.fromMillis(nowMs),
+      },
+      {merge: true}
+    );
   });
+
+  if (dailyExceeded) {
+    logAction("chat.message.daily_limit", {userId: session.userId}, "warn");
+    res.status(429).json({error: "Daily limit exceeded"});
+    return;
+  }
 
   if (isDuplicate) {
     logAction("chat.message.duplicate", {
@@ -156,6 +213,50 @@ export async function handleChatPost(
     res.status(200).json({status: "duplicate"});
     return;
   }
+
+  let attachmentId: string | undefined;
+  if (attachment) {
+    attachmentId = crypto.randomUUID();
+    const attRef = deps.db
+      .collection("ephemeral_attachments")
+      .doc(attachmentId);
+    const b64 = attachment.dataBase64;
+    if (b64.length <= ATTACHMENT_CHUNK_CHARS) {
+      const attDoc: EphemeralAttachmentDoc = {
+        userId: session.userId,
+        mimeType: attachment.mimeType,
+        dataBase64: b64,
+        byteSize: attachmentBytes,
+        createdAt: Timestamp.fromMillis(nowMs),
+        expiresAt: Timestamp.fromMillis(nowMs + EPHEMERAL_ATTACHMENT_TTL_MS),
+      };
+      await attRef.set(attDoc);
+    } else {
+      const chunks: string[] = [];
+      for (let i = 0; i < b64.length; i += ATTACHMENT_CHUNK_CHARS) {
+        chunks.push(b64.slice(i, i + ATTACHMENT_CHUNK_CHARS));
+      }
+      const attDoc: EphemeralAttachmentDoc = {
+        userId: session.userId,
+        mimeType: attachment.mimeType,
+        dataBase64: "",
+        chunkCount: chunks.length,
+        byteSize: attachmentBytes,
+        createdAt: Timestamp.fromMillis(nowMs),
+        expiresAt: Timestamp.fromMillis(nowMs + EPHEMERAL_ATTACHMENT_TTL_MS),
+      };
+      await attRef.set(attDoc);
+      await Promise.all(
+        chunks.map((data, idx) =>
+          attRef.collection("chunks").doc(String(idx)).set({data})
+        )
+      );
+    }
+  }
+
+  const savedUserText = attachment ?
+    (text ? `[קובץ מצורף] ${text}` : "[קובץ מצורף]") :
+    text;
 
   // Persist user message immediately so page refreshes never lose it
   const sessionRef = deps.db
@@ -169,7 +270,7 @@ export async function handleChatPost(
     [];
   const userMsg: SessionMessage = {
     role: "user",
-    content: text,
+    content: savedUserText,
     timestamp: Timestamp.fromMillis(nowMs),
   };
   await sessionRef.set(
@@ -184,13 +285,21 @@ export async function handleChatPost(
   await deps.enqueueTurn({
     userId: session.userId,
     messageId,
-    text,
+    text: savedUserText,
     timestampMs: nowMs,
+    ...(attachmentId ? {attachmentId} : {}),
   });
 
   logAction("chat.message.enqueued", {
     userId: session.userId,
     messageId,
+    ...(attachment ?
+      {
+        hasAttachment: true,
+        byteSize: attachmentBytes,
+        mimeType: attachment.mimeType,
+      } :
+      {}),
   });
   res.status(202).json({status: "queued", messageId});
 }
@@ -246,7 +355,14 @@ export async function handleChatHistoryGet(
     return;
   }
 
-  const messages = (data.messages ?? []).map((m) => ({
+  const sinceRaw = typeof req.query?.since === "string" ? req.query.since : "";
+  const sinceMs = /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : 0;
+  const rawMessages = data.messages ?? [];
+  const filtered = sinceMs > 0 ?
+    rawMessages.filter((m) => m.timestamp.toMillis() > sinceMs) :
+    rawMessages;
+
+  const messages = filtered.map((m) => ({
     role: m.role,
     content: m.content,
     kind: m.kind ?? "chat",
@@ -378,6 +494,7 @@ async function defaultGenerateTurn(
     contents: input.contents,
     config: {
       systemInstruction: input.systemInstruction,
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
       ...(input.tools.length > 0 ?
         {tools: [{functionDeclarations: input.tools}]} :
         {}),
@@ -434,6 +551,50 @@ async function acquireTurnLock(
 }
 
 /**
+ * Converts an ephemeral attachment into Vertex AI content parts in memory.
+ * Text/Word documents are extracted, truncated, and wrapped as untrusted data.
+ *
+ * @param {string} mimeType Validated MIME type.
+ * @param {string} dataBase64 Base64-encoded file bytes.
+ * @return {Promise<Array<Record<string, unknown>>>} Vertex AI parts.
+ */
+async function buildAttachmentParts(
+  mimeType: string,
+  dataBase64: string
+): Promise<Array<Record<string, unknown>>> {
+  if (mimeType.startsWith("image/") || mimeType === "application/pdf") {
+    return [{inlineData: {mimeType, data: dataBase64}}];
+  }
+
+  const buf = Buffer.from(dataBase64, "base64");
+  let extracted = "";
+
+  if (
+    mimeType ===
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  ) {
+    const res = await mammoth.extractRawText({buffer: buf});
+    extracted = res.value || "";
+  } else if (mimeType === "application/msword") {
+    try {
+      const res = await mammoth.extractRawText({buffer: buf});
+      extracted = res.value || "";
+    } catch {
+      extracted = buf
+        .toString("utf8")
+        .replace(/[^\x20-\x7E\u0590-\u05FF\n\r\t]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+  } else {
+    extracted = buf.toString("utf8");
+  }
+
+  const truncated = extracted.slice(0, MAX_ATTACHMENT_TEXT_CHARS);
+  return [{text: wrapUntrustedData("attachment", truncated)}];
+}
+
+/**
  * Executes a single queued assistant turn with per-user locking, Vertex AI
  * eu multi-region inference, two-layer tool enforcement, URL stripping,
  * session persistence, and zero-PII Web Push notification.
@@ -455,14 +616,52 @@ export async function processAssistantTurn(
     throw new Error("TURN_LOCK_BUSY");
   }
 
+  let attachmentChunkCount = 0;
   try {
     const userRef = deps.db.collection("users").doc(userId);
-    const [userSnap, prefSnap, secretSnap, sessionSnap] = await Promise.all([
-      userRef.get(),
-      userRef.collection("config").doc("preferences").get(),
-      userRef.collection("secrets").doc("google_oauth").get(),
-      userRef.collection("sessions").doc("active").get(),
-    ]);
+    const msgDocRef = payload.messageId ?
+      deps.db.collection("processed_messages").doc(payload.messageId) :
+      null;
+    const attDocRef = payload.attachmentId ?
+      deps.db.collection("ephemeral_attachments").doc(payload.attachmentId) :
+      null;
+    const [userSnap, prefSnap, secretSnap, sessionSnap, msgSnap, attSnap] =
+      await Promise.all([
+        userRef.get(),
+        userRef.collection("config").doc("preferences").get(),
+        userRef.collection("secrets").doc("google_oauth").get(),
+        userRef.collection("sessions").doc("active").get(),
+        msgDocRef ? msgDocRef.get() : Promise.resolve(null),
+        attDocRef ? attDocRef.get() : Promise.resolve(null),
+      ]);
+
+    if (msgSnap && msgSnap.exists && msgSnap.data()?.completedAt) {
+      logAction("llm.turn.duplicate_skipped", {
+        userId,
+        messageId: payload.messageId,
+      });
+      return "";
+    }
+
+    const attData = attSnap && attSnap.exists ?
+      (attSnap.data() as EphemeralAttachmentDoc) :
+      null;
+    let attachmentBase64 = attData?.dataBase64 ?? "";
+    if (attData && attDocRef && attData.chunkCount && attData.chunkCount > 0) {
+      attachmentChunkCount = attData.chunkCount;
+      const chunkSnaps = await Promise.all(
+        Array.from({length: attData.chunkCount}, (_, idx) =>
+          attDocRef.collection("chunks").doc(String(idx)).get()
+        )
+      );
+      attachmentBase64 = chunkSnaps
+        .map((s) => (s.data()?.data as string | undefined) ?? "")
+        .join("");
+    }
+    const attachmentParts =
+      attData && attData.userId === userId && attachmentBase64 ?
+        await buildAttachmentParts(attData.mimeType, attachmentBase64) :
+        [];
 
     const profile = (userSnap.data() as UserProfile | undefined) ?? {
       displayName: "Family Member",
@@ -477,7 +676,7 @@ export async function processAssistantTurn(
     const existingHistory = sessionSnap.exists ?
       ((sessionSnap.data()?.messages as SessionMessage[] | undefined) ?? []) :
       [];
-    const recentHistory = existingHistory.slice(-20);
+    const recentHistory = existingHistory.slice(-MAX_CONTEXT_MESSAGES);
     const lastHist = recentHistory[recentHistory.length - 1];
     const alreadySavedUserMsg =
       lastHist &&
@@ -495,6 +694,12 @@ export async function processAssistantTurn(
     if (!alreadySavedUserMsg) {
       contents.push({role: "user", parts: [{text}]});
     }
+    if (attachmentParts.length > 0 && contents.length > 0) {
+      const lastContent = contents[contents.length - 1];
+      if (lastContent.role === "user") {
+        lastContent.parts = [...lastContent.parts, ...attachmentParts];
+      }
+    }
 
     const location =
       deps.vertexLocation ||
@@ -502,17 +707,25 @@ export async function processAssistantTurn(
       DEFAULT_VERTEX_LOCATION;
     const model =
       deps.vertexModel || process.env.VERTEX_MODEL_ID || DEFAULT_VERTEX_MODEL;
-    const systemInstruction = buildSystemInstruction(
+    const baseInstruction = buildSystemInstruction(
       profile.displayName,
       prefs.systemPromptCustom,
       nowMs
     );
+    const memories =
+      prefs.memoryEnabled !== false ?
+        await listUserMemories(deps.db, userId) :
+        [];
+    const memoryBlock = buildUserMemoryPromptBlock(memories);
+    const systemInstruction = memoryBlock ?
+      `${baseInstruction}\n\n${memoryBlock}` :
+      baseInstruction;
     const runModel =
       deps.generateTurn ?? ((inp) => defaultGenerateTurn(deps.projectId, inp));
 
     let finalRawText = "";
     let taskProposals = 0;
-    let readExternalData = false;
+    let readExternalData = attachmentParts.length > 0;
     const externalReadTools = new Set([
       "search_gmail",
       "read_gmail_thread",
@@ -521,51 +734,59 @@ export async function processAssistantTurn(
       "web_search",
     ]);
 
-    for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
-      const result = await runModel({
-        model,
-        location,
-        systemInstruction,
-        contents,
-        tools: boundTools,
-      });
-
-      const calls = result.functionCalls ?? [];
-      if (calls.length === 0) {
-        finalRawText = result.text ?? "";
-        break;
-      }
-
-      contents.push(
-        result.modelContent ?? {
-          role: "model",
-          parts: calls.map((c) => ({
-            functionCall: {name: c.name, args: c.args},
-          })),
-        }
-      );
-
-      const responseParts: Array<Record<string, unknown>> = [];
-      for (const call of calls) {
-        taskProposals++;
-        const toolName = call.name || "";
-        const toolOutput = await executeWorkspaceTool(
-          {...deps, blockRoutineCreation: readExternalData},
-          userId,
-          toolName,
-          call.args
-        );
-        if (externalReadTools.has(toolName)) {
-          readExternalData = true;
-        }
-        responseParts.push({
-          functionResponse: {
-            name: toolName,
-            response: {result: toolOutput},
-          },
+    try {
+      for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
+        const result = await runModel({
+          model,
+          location,
+          systemInstruction,
+          contents,
+          tools: boundTools,
         });
+
+        const calls = result.functionCalls ?? [];
+        if (calls.length === 0) {
+          finalRawText = result.text ?? "";
+          break;
+        }
+
+        contents.push(
+          result.modelContent ?? {
+            role: "model",
+            parts: calls.map((c) => ({
+              functionCall: {name: c.name, args: c.args},
+            })),
+          }
+        );
+
+        const responseParts: Array<Record<string, unknown>> = [];
+        for (const call of calls) {
+          taskProposals++;
+          const toolName = call.name || "";
+          const toolOutput = await executeWorkspaceTool(
+            {...deps, blockRoutineCreation: readExternalData},
+            userId,
+            toolName,
+            call.args
+          );
+          if (externalReadTools.has(toolName)) {
+            readExternalData = true;
+          }
+          responseParts.push({
+            functionResponse: {
+              name: toolName,
+              response: {result: toolOutput},
+            },
+          });
+        }
+        contents.push({role: "user", parts: responseParts});
       }
-      contents.push({role: "user", parts: responseParts});
+    } catch (turnErr) {
+      logger.error("processAssistantTurn model/tool error", sanitizeError(
+        turnErr
+      ));
+      finalRawText =
+        "מצטער, אירעה שגיאה בעיבוד הבקשה (או שחרגה ממגבלת הזמן). נסה/י שוב.";
     }
 
     const safeReply =
@@ -604,11 +825,18 @@ export async function processAssistantTurn(
         {merge: true}
       );
 
+    if (msgDocRef) {
+      await msgDocRef.set(
+        {completedAt: Timestamp.fromMillis(nowMs)},
+        {merge: true}
+      );
+    }
+
     // Send generic zero-PII Web Push notification to registered devices
     if (deps.sendWebPush) {
       const subsSnap = await userRef.collection("push_subscriptions").get();
       const pushPayload = JSON.stringify({
-        title: "העוזר המשפחתי",
+        title: "עוזר אישי",
         body: "יש לך תשובה חדשה",
       });
       for (const docSnap of subsSnap.docs) {
@@ -639,15 +867,42 @@ export async function processAssistantTurn(
 
     return safeReply;
   } finally {
-    await deps.db
-      .collection("users")
-      .doc(userId)
-      .collection("locks")
-      .doc("turn")
-      .delete()
-      .catch((err) =>
-        logger.warn("Failed releasing turn lock", sanitizeError(err))
+    const cleanupPromises: Promise<unknown>[] = [
+      deps.db
+        .collection("users")
+        .doc(userId)
+        .collection("locks")
+        .doc("turn")
+        .delete()
+        .catch((err) =>
+          logger.warn("Failed releasing turn lock", sanitizeError(err))
+        ),
+    ];
+    if (payload.attachmentId) {
+      const attRef = deps.db
+        .collection("ephemeral_attachments")
+        .doc(payload.attachmentId);
+      for (let i = 0; i < attachmentChunkCount; i++) {
+        cleanupPromises.push(
+          attRef
+            .collection("chunks")
+            .doc(String(i))
+            .delete()
+            .catch(() => undefined)
+        );
+      }
+      cleanupPromises.push(
+        attRef
+          .delete()
+          .catch((err) =>
+            logger.warn(
+              "Failed deleting ephemeral attachment",
+              sanitizeError(err)
+            )
+          )
       );
+    }
+    await Promise.all(cleanupPromises);
   }
 }
 
