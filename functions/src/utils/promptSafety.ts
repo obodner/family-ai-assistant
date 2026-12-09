@@ -22,6 +22,17 @@ export function wrapUntrustedData(
 }
 
 /**
+ * Strips angle brackets (< and >) from interpolated prompt variables so
+ * user-supplied text cannot break out of XML prompt sections.
+ *
+ * @param {string} value Raw interpolated value.
+ * @return {string} Sanitized string without < or >.
+ */
+export function sanitizeXmlVar(value: string): string {
+  return value.replace(/[<>]/g, "").trim();
+}
+
+/**
  * Strips all HTTP/HTTPS URLs, markdown images, and markdown links from
  * model-generated text to prevent exfiltration or phishing links.
  *

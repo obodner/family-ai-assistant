@@ -354,7 +354,7 @@ describe("Sprint 8: Explicit Memory (תזכור ש...)", () => {
       );
       expect(chatSys).toContain("<user_memory>");
       expect(chatSys).toContain("אני צמחוני");
-      expect(chatSys.indexOf("SECURITY RULE")).toBeLessThan(
+      expect(chatSys.indexOf("<security>")).toBeLessThan(
         chatSys.indexOf("<user_memory>")
       );
 
@@ -409,7 +409,8 @@ describe("Sprint 8: Explicit Memory (תזכור ש...)", () => {
           timestampMs: NOW_MS + 1000,
         }
       );
-      expect(disabledSys).not.toContain("<user_memory>");
+      expect(disabledSys).not.toContain("</user_memory>");
+      expect(disabledSys).not.toContain("אני צמחוני");
     });
 
   it("supports confirm card, Settings CRUD, forget all & zero-PII logs",

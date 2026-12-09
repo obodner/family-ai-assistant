@@ -12,6 +12,7 @@
 
   const micBtn = document.getElementById("mic-btn");
   const chatSendBtn = document.getElementById("chat-send-btn");
+  const chatStopBtn = document.getElementById("chat-stop-btn");
   const attachBtn = document.getElementById("attach-btn");
   const cameraBtn = document.getElementById("camera-btn");
   const attachmentMenu = document.getElementById("attachment-menu");
@@ -102,6 +103,7 @@
   let pollTimer = null;
   let pollGeneration = 0;
   let pollAbortController = null;
+  let workingStatusTimer = null;
   let historyLoadInFlight = null;
   let lastVisibilityLoadMs = 0;
   let lastServerTimestampMs = 0;
@@ -702,6 +704,55 @@
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   }
 
+  function removeAssistantWorkingBubble() {
+    isAssistantWorking = false;
+    updateComposerState();
+    if (workingStatusTimer) {
+      clearTimeout(workingStatusTimer);
+      workingStatusTimer = null;
+    }
+    const workingEl = document.getElementById("assistant-working-bubble");
+    if (workingEl) workingEl.remove();
+    const ackEl = document.getElementById("temp-ack-badge");
+    if (ackEl) ackEl.remove();
+  }
+
+  function showAssistantWorkingBubble() {
+    isAssistantWorking = true;
+    updateComposerState();
+    const existing = document.getElementById("assistant-working-bubble");
+    if (existing) existing.remove();
+    if (workingStatusTimer) {
+      clearTimeout(workingStatusTimer);
+      workingStatusTimer = null;
+    }
+
+    const bubble = document.createElement("div");
+    bubble.id = "assistant-working-bubble";
+    bubble.className = "msg-bubble model typing-bubble";
+
+    const dots = document.createElement("span");
+    dots.className = "typing-dots";
+    for (let i = 0; i < 3; i++) {
+      dots.appendChild(document.createElement("span"));
+    }
+    bubble.appendChild(dots);
+
+    const label = document.createElement("span");
+    label.className = "typing-label";
+    label.textContent = "מעבד את הבקשה...";
+    bubble.appendChild(label);
+
+    chatMessagesEl.appendChild(bubble);
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+
+    workingStatusTimer = setTimeout(() => {
+      if (document.body.contains(label)) {
+        label.textContent = "עדיין עובד על זה...";
+      }
+    }, 12000);
+  }
+
   function stopReplyPolling() {
     pollGeneration++;
     if (pollTimer) {
@@ -712,11 +763,13 @@
       pollAbortController.abort();
       pollAbortController = null;
     }
+    removeAssistantWorkingBubble();
   }
 
   function startReplyPolling(expectedMinLen, isVoice = false) {
-    showTempAckBubble(isVoice);
     stopReplyPolling();
+    showTempAckBubble(isVoice);
+    showAssistantWorkingBubble();
     const gen = pollGeneration;
     const controller = new AbortController();
     pollAbortController = controller;
@@ -744,8 +797,7 @@
           }
           const modelMsgs = newMsgs.filter((m) => m.role === "model");
           if (modelMsgs.length > 0) {
-            const oldAck = chatMessagesEl.querySelector(".ack-badge");
-            if (oldAck) oldAck.remove();
+            removeAssistantWorkingBubble();
             for (const m of modelMsgs) {
               appendBubble(m.role, m.content, m.timestampMs, m.kind);
             }
@@ -762,8 +814,6 @@
       }
       if (gen !== pollGeneration) return;
       if (attempts >= 90) {
-        const oldAck = chatMessagesEl.querySelector(".ack-badge");
-        if (oldAck) oldAck.remove();
         stopReplyPolling();
         showBanner("לא התקבלה תשובה מהעוזר בזמן. נסה/י לשלוח שוב.", true);
         return;
@@ -1499,8 +1549,17 @@
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ]);
   let stagedAttachment = null;
+  let isAssistantWorking = false;
 
   function updateComposerState() {
+    if (isAssistantWorking) {
+      micBtn.classList.add("hidden");
+      chatSendBtn.classList.add("hidden");
+      cameraBtn.classList.add("hidden");
+      if (chatStopBtn) chatStopBtn.classList.remove("hidden");
+      return;
+    }
+    if (chatStopBtn) chatStopBtn.classList.add("hidden");
     const isActive =
       (chatInput.value || "").trim().length > 0 || Boolean(stagedAttachment);
     micBtn.classList.toggle("hidden", isActive);
@@ -1714,8 +1773,30 @@
 
   updateComposerState();
 
+  if (chatStopBtn) {
+    chatStopBtn.addEventListener("click", async () => {
+      chatStopBtn.disabled = true;
+      try {
+        await fetch("/assistant/api/chat/cancel", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+      } catch (_err) {
+        // Ignore network error on cancel
+      } finally {
+        chatStopBtn.disabled = false;
+        stopReplyPolling();
+        appendBubble("model", "הבקשה בוטלה.", Date.now());
+      }
+    });
+  }
+
   chatForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (isAssistantWorking) {
+      showBanner("העוזר עדיין מעבד את הבקשה הקודמת.", true);
+      return;
+    }
     const text = (chatInput.value || "").trim();
     if (!text && !stagedAttachment) return;
 
@@ -1737,6 +1818,7 @@
     const prevCount = chatMessagesEl.querySelectorAll(".msg-bubble").length;
     appendBubble("user", displayUserText, Date.now());
     showTempAckBubble(usedVoice);
+    showAssistantWorkingBubble();
 
     const payload = {
       messageId,
@@ -1760,7 +1842,12 @@
     });
 
     if (!res.ok) {
-      showBanner("שליחת ההודעה נכשלה.", true);
+      removeAssistantWorkingBubble();
+      if (res.status === 409) {
+        showBanner("העוזר עדיין מעבד את הבקשה הקודמת.", true);
+      } else {
+        showBanner("שליחת ההודעה נכשלה.", true);
+      }
       return;
     }
 

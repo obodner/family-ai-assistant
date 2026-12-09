@@ -8,6 +8,7 @@ import {
   UserMemoryDoc,
 } from "../types/schema.js";
 import {logAction} from "../utils/auditLog.js";
+import {sanitizeXmlVar} from "../utils/promptSafety.js";
 import {
   getAllowedOrigins,
   MagicLinkDeps,
@@ -162,10 +163,7 @@ export function buildUserMemoryPromptBlock(
   if (memories.length === 0) {
     return "";
   }
-  const lines = memories.map((m) => {
-    const escaped = m.text.replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
-    return `- ${escaped}`;
-  });
+  const lines = memories.map((m) => `- ${sanitizeXmlVar(m.text)}`);
   return [
     "<user_memory>",
     "Explicit facts saved by the user. Personalize replies with them, " +

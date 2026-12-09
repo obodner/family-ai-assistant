@@ -10,6 +10,7 @@ vi.mock("firebase-functions/logger", () => ({
 }));
 
 import {
+  handleChatCancel,
   handleChatHistoryGet,
   handleChatPost,
   handlePushSubscribe,
@@ -400,7 +401,7 @@ describe("Sprint 2: PWA Chat API, eu Vertex Worker & Session Lifecycle", () => {
       );
 
       expect(usedLocation).toBe("eu");
-      expect(usedModel).toBe("gemini-4-hydrogen");
+      expect(usedModel).toBe("gemini-3.8-flash");
       expect(reply).not.toContain("evil.example");
       expect(sentPushes).toHaveLength(1);
       expect(sentPushes[0]).not.toContain("הכל פנוי");
@@ -708,5 +709,75 @@ describe("Sprint 2: PWA Chat API, eu Vertex Worker & Session Lifecycle", () => {
       expect(serialized).toContain("external_untrusted_data");
       expect(serialized).toContain("BLOCKED_AFTER_EXTERNAL_DATA");
       expect(store.has(`ephemeral_attachments/${attId}`)).toBe(false);
+    });
+
+  it("blocks concurrent POST with 409 and supports handleChatCancel",
+    async () => {
+      const {db, store} = createInMemoryDb();
+      const rawSession = "x".repeat(40);
+      store.set(`web_sessions/${sha256Hex(rawSession)}`, {
+        userId: "userX",
+        expiresAt: Timestamp.fromMillis(NOW_MS + 30 * 86400_000),
+        lastAuthAt: Timestamp.fromMillis(NOW_MS),
+        createdAt: Timestamp.fromMillis(NOW_MS),
+      });
+      store.set("users/userX", {displayName: "Oren"});
+      store.set("users/userX/sessions/active", {
+        messages: [
+          {
+            role: "user",
+            content: "שאלה ראשונה",
+            timestamp: Timestamp.fromMillis(NOW_MS - 1000),
+          },
+        ],
+        expiresAt: Timestamp.fromMillis(NOW_MS + 86400_000),
+      });
+      store.set("users/userX/locks/turn", {
+        lockedAt: Timestamp.fromMillis(NOW_MS - 1000),
+        expiresAt: Timestamp.fromMillis(NOW_MS + 60000),
+        cancelled: false,
+      });
+
+      const busyRes = createMockRes();
+      await handleChatPost(
+        createMockReq({
+          body: {messageId: "msg-busy-1", text: "שאלה שניה"},
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        busyRes as unknown as Response,
+        {
+          db: db as never,
+          portalOrigin: PORTAL_ORIGIN,
+          allowedOrigins: [PORTAL_ORIGIN],
+          nowMs: () => NOW_MS,
+          enqueueTurn: async () => undefined,
+        }
+      );
+      expect(busyRes.statusCode).toBe(409);
+
+      const cancelRes = createMockRes();
+      await handleChatCancel(
+        createMockReq({
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        cancelRes as unknown as Response,
+        {
+          db: db as never,
+          portalOrigin: PORTAL_ORIGIN,
+          allowedOrigins: [PORTAL_ORIGIN],
+          nowMs: () => NOW_MS,
+        }
+      );
+      expect(cancelRes.statusCode).toBe(200);
+      const lockDoc = store.get("users/userX/locks/turn") as {
+        cancelled?: boolean;
+      };
+      expect(lockDoc.cancelled).toBe(true);
+      const sess = store.get("users/userX/sessions/active") as {
+        messages: Array<{content: string}>;
+      };
+      expect(sess.messages[sess.messages.length - 1].content).toBe(
+        "הבקשה בוטלה."
+      );
     });
 });

@@ -1,4 +1,4 @@
-import {GoogleGenAI} from "@google/genai";
+import {GoogleGenAI, ThinkingLevel} from "@google/genai";
 import {Firestore} from "firebase-admin/firestore";
 import {Request} from "firebase-functions/v2/https";
 import {Response} from "express";
@@ -64,6 +64,9 @@ async function defaultTranscribeAudio(
     ],
     config: {
       systemInstruction: TRANSCRIBE_SYSTEM_PROMPT,
+      ...(model.includes("flash") ?
+        {thinkingConfig: {thinkingLevel: ThinkingLevel.MINIMAL}} :
+        {}),
     },
   });
   return (response.text ?? "").trim();
@@ -174,7 +177,7 @@ export async function handleVoiceTranscribe(
     const location =
       deps.vertexLocation || process.env.VERTEX_LOCATION || "eu";
     const model =
-      deps.vertexModel || process.env.VERTEX_MODEL_ID || "gemini-4-hydrogen";
+      deps.vertexModel || process.env.VERTEX_MODEL_ID || "gemini-3.8-flash";
     const transcript = deps.transcribeAudio ?
       await deps.transcribeAudio(audioBase64, mimeType) :
       await defaultTranscribeAudio(

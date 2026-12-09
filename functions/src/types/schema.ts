@@ -42,6 +42,9 @@ export const PhoneE164Schema = z
 export const UserRoleSchema = z.enum(["admin", "member"]);
 export type UserRole = z.infer<typeof UserRoleSchema>;
 
+export const UserGenderSchema = z.enum(["male", "female"]);
+export type UserGender = z.infer<typeof UserGenderSchema>;
+
 /**
  * Firestore document: users/{userId}
  */
@@ -51,6 +54,7 @@ export interface UserProfile {
   familyId: string | null;
   role: UserRole;
   expectedEmail?: string | null;
+  gender?: UserGender | null;
   createdAt: Timestamp;
 }
 
@@ -60,6 +64,7 @@ export const UserProfileSchema = z.object({
   familyId: z.string().min(1).nullable(),
   role: UserRoleSchema,
   expectedEmail: z.string().email().nullable().optional(),
+  gender: UserGenderSchema.nullable().optional(),
   createdAt: z.instanceof(Timestamp),
 });
 
@@ -508,6 +513,7 @@ export interface ProcessedMessageDoc {
 export interface TurnLockDoc {
   lockedAt: Timestamp;
   expiresAt: Timestamp;
+  cancelled?: boolean;
 }
 
 export interface PushSubscriptionDoc {

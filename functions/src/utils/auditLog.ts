@@ -24,6 +24,7 @@ export type AuditEvent =
   | "chat.message.duplicate"
   | "chat.message.rate_limited"
   | "chat.message.daily_limit"
+  | "chat.message.cancelled"
   | "llm.turn.completed"
   | "llm.turn.duplicate_skipped"
   | "tool.executed"

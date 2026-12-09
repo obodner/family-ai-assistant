@@ -1,5 +1,10 @@
 import * as crypto from "crypto";
-import {FunctionDeclaration, GoogleGenAI, Type} from "@google/genai";
+import {
+  FunctionDeclaration,
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+} from "@google/genai";
 import {Firestore, Timestamp} from "firebase-admin/firestore";
 import {OAuth2Client} from "google-auth-library";
 import {z} from "zod";
@@ -405,7 +410,7 @@ export function getBoundTools(
       [TOOL_DECLARATIONS.propose_memory, TOOL_DECLARATIONS.list_memories] :
       []),
   ];
-  if (!secret || secret.needsReconnect) {
+  if (!secret || secret.needsReconnect || !secret.encryptedRefreshToken) {
     return bound;
   }
   const scopes = new Set<string>(secret.scopes);
@@ -481,15 +486,42 @@ export async function executeWorkspaceTool(
           deps.projectId || process.env.GCLOUD_PROJECT || "familyai-assistant",
         location: deps.vertexLocation || process.env.VERTEX_LOCATION || "eu",
       });
-      const res = await ai.models.generateContent({
-        model:
-          deps.vertexModel ||
-          process.env.VERTEX_MODEL_ID ||
-          "gemini-4-hydrogen",
-        contents: parsed.data.query,
-        config: {tools: [{googleSearch: {}}]},
-      });
-      answer = (res.text ?? "").slice(0, MAX_BODY_CHARS);
+      const primaryModel =
+        process.env.VERTEX_SEARCH_MODEL_ID || "gemini-3.8-flash";
+      const fallbackModel =
+        deps.vertexModel ||
+        process.env.VERTEX_MODEL_ID ||
+        "gemini-4-hydrogen";
+      try {
+        const res = await ai.models.generateContent({
+          model: primaryModel,
+          contents: parsed.data.query,
+          config: {
+            maxOutputTokens: 512,
+            ...(primaryModel.includes("flash") ?
+              {thinkingConfig: {thinkingLevel: ThinkingLevel.MINIMAL}} :
+              {}),
+            tools: [{googleSearch: {}}],
+          },
+        });
+        answer = (res.text ?? "").slice(0, MAX_BODY_CHARS);
+      } catch (err) {
+        const status = (err as {status?: number}).status;
+        if (status === 429 || status === 404 || status === 503) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const res = await ai.models.generateContent({
+            model: fallbackModel,
+            contents: parsed.data.query,
+            config: {
+              maxOutputTokens: 512,
+              tools: [{googleSearch: {}}],
+            },
+          });
+          answer = (res.text ?? "").slice(0, MAX_BODY_CHARS);
+        } else {
+          throw err;
+        }
+      }
     }
     logAction("tool.executed", {userId, toolName, resultCount: answer ? 1 : 0});
     return wrapUntrustedData("web_search", {answer});
