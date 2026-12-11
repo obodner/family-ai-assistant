@@ -9,8 +9,9 @@
   <link rel="icon" href="/logo.png" type="image/png" />
   <link rel="apple-touch-icon" href="/logo.png" />
   <title>העוזר האישי</title>
-  <link rel="stylesheet" href="/styles.css?v=35" />
+  <link rel="stylesheet" href="/styles.css?v=36" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="https://apis.google.com/js/api.js" async defer></script>
 </head>
 <body>
   <main class="container">
@@ -128,7 +129,22 @@
 
       <section id="docs-card" class="card hidden">
         <div id="docs-list-view">
-          <h2>המסמכים שלי</h2>
+          <div class="drive-workspace-section">
+            <div class="drive-section-header">
+              <div>
+                <h2>קבצי Google Drive</h2>
+                <p class="muted drive-subtitle">תיקיית TikTak AI Assistant — קבצים שהעוזר מורשה לקרוא או לעדכן</p>
+              </div>
+              <button id="drive-add-file-btn" class="btn btn-sm primary hidden" type="button">
+                + הוסף קובץ לעוזר
+              </button>
+            </div>
+            <div id="drive-files-list" class="docs-list"></div>
+          </div>
+
+          <div class="divider"></div>
+
+          <h2>מסמכי מחקר ושמורים</h2>
           <div id="docs-list" class="docs-list"></div>
         </div>
         <div id="doc-viewer" class="doc-viewer hidden">
@@ -250,6 +266,24 @@
             </select>
           </div>
 
+          <div class="toggle-row">
+            <span>
+              <strong>Google Drive</strong>
+              <small id="granted-drive" class="muted"></small>
+              <a id="upgrade-drive-link" class="upgrade-link hidden" href="/assistant/oauth/start?upgrade=drive_file">
+                אשר גישה לתיקיית העוזר ב-Google Drive
+              </a>
+              <button id="manage-drive-files-link" class="link-btn hidden" type="button">
+                נהל קבצים ←
+              </button>
+            </span>
+            <select id="level-drive" class="level-select">
+              <option value="off">כבוי</option>
+              <option value="read">קריאה בלבד</option>
+              <option value="act">קריאה + יצירה/עריכה (באישור)</option>
+            </select>
+          </div>
+
           <label class="toggle-row">
             <span>
               <strong>קלט קולי</strong>
@@ -328,6 +362,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=35" defer></script>
+  <script src="/app.js?v=36" defer></script>
 </body>
 </html>

@@ -736,6 +736,13 @@ function buildSystemInstruction(
       "it, show in plain language the exact title, schedule (days and " +
       "time), sources, and prompt, and say the user can edit it in the " +
       "settings portal ('הגדרות').",
+    "- Google Drive Workspace (list_drive_files, read_drive_file, " +
+      "propose_create_drive_file, propose_update_drive_file): You can " +
+      "only access files inside the user's authorized 'TikTak AI " +
+      "Assistant' folder. Always call list_drive_files first to find " +
+      "the exact fileId before reading or updating a file. All file " +
+      "creations and edits go through a confirmation card; tell the " +
+      "user it is waiting for approval.",
     "</tools_and_actions>",
     "",
     "<security>",
@@ -1112,11 +1119,14 @@ export async function processAssistantTurn(
       "read_gmail_thread",
       "list_calendar_events",
       "list_tasks",
+      "list_drive_files",
+      "read_drive_file",
       "web_search",
     ]);
     const untrustedThirdPartyTools = new Set([
       "search_gmail",
       "read_gmail_thread",
+      "read_drive_file",
       "web_search",
     ]);
 

@@ -22,6 +22,10 @@ import {decryptToken, encryptToken, KmsClientLike} from "../utils/kms.js";
 import {logAction} from "../utils/auditLog.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
+  DRIVE_FILE_SCOPE,
+  ensureWorkspaceFolder,
+} from "./drive.js";
+import {
   getAllowedOrigins,
   isRecentAuth,
   MagicLinkDeps,
@@ -62,6 +66,7 @@ export interface OAuthDeps extends MagicLinkDeps {
   clientId: string;
   createOAuthClient: () => OAuthClientLike;
   kmsClient?: KmsClientLike;
+  fetchFn?: typeof fetch;
 }
 
 /**
@@ -180,6 +185,9 @@ export async function handleOAuthStart(
   } else if (upgrade === "tasks_act") {
     requestedScopes = ["https://www.googleapis.com/auth/tasks"];
     includeGranted = true;
+  } else if (upgrade === "drive_file") {
+    requestedScopes = [DRIVE_FILE_SCOPE];
+    includeGranted = true;
   } else if (reduceMode) {
     const prefSnap = await deps.db
       .collection("users")
@@ -198,6 +206,13 @@ export async function handleOAuthStart(
     }
     if (prefs.tasksEnabled || prefs.tasksLevel === "read") {
       requestedScopes.push("https://www.googleapis.com/auth/tasks.readonly");
+    }
+    if (
+      prefs.driveEnabled ||
+      prefs.driveLevel === "read" ||
+      prefs.driveLevel === "act"
+    ) {
+      requestedScopes.push(DRIVE_FILE_SCOPE);
     }
   }
 
@@ -414,6 +429,7 @@ export async function handleOAuthCallback(
   const hasTasksRead =
     hasTasksWrite ||
     grantedSet.has("https://www.googleapis.com/auth/tasks.readonly");
+  const hasDriveFile = grantedSet.has(DRIVE_FILE_SCOPE);
 
   const prefUpdates: Record<string, unknown> = {};
   if (!hasGmail) {
@@ -428,6 +444,10 @@ export async function handleOAuthCallback(
     prefUpdates.tasksEnabled = false;
     prefUpdates.tasksLevel = "off";
   }
+  if (!hasDriveFile) {
+    prefUpdates.driveEnabled = false;
+    prefUpdates.driveLevel = "off";
+  }
   if (Object.keys(prefUpdates).length > 0) {
     await deps.db
       .collection("users")
@@ -435,6 +455,24 @@ export async function handleOAuthCallback(
       .collection("config")
       .doc("preferences")
       .set(prefUpdates, {merge: true});
+  }
+
+  // Auto-provision dedicated "TikTak AI Assistant" Drive folder on connect
+  if (hasDriveFile && tokens.access_token) {
+    try {
+      await ensureWorkspaceFolder(
+        deps.db,
+        session.userId,
+        tokens.access_token,
+        deps.fetchFn ?? fetch,
+        curPrefs.driveWorkspaceFolderId
+      );
+    } catch (err) {
+      logger.warn(
+        "Best-effort Drive workspace folder provisioning failed",
+        {userId: session.userId, ...sanitizeError(err)}
+      );
+    }
   }
 
   if (deps.sendWhatsAppMessage) {
@@ -504,6 +542,8 @@ export async function disconnectUserGoogleAccount(
         gmailEnabled: false,
         calendarEnabled: false,
         tasksEnabled: false,
+        driveEnabled: false,
+        driveLevel: "off",
       },
       {merge: true}
     );

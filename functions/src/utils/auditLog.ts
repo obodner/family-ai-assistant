@@ -30,6 +30,7 @@ export type AuditEvent =
   | "llm.turn.duplicate_skipped"
   | "tool.executed"
   | "tool.blocked"
+  | "tool.error"
   | "action.proposed"
   | "action.approved"
   | "action.rejected"
@@ -53,7 +54,17 @@ export type AuditEvent =
   | "memory.proposed"
   | "memory.saved"
   | "memory.deleted"
-  | "memory.purged_all";
+  | "memory.purged_all"
+  | "drive.folder_provisioned"
+  | "drive.file_created"
+  | "drive.file_updated"
+  | "drive.picker_token_issued"
+  | "drive.picker_token_failed"
+  | "drive.add_parent_failed"
+  | "drive.files_attached"
+  | "drive.attach_failed"
+  | "drive.detach_parent_warning"
+  | "drive.file_removed";
 
 export interface AuditMetadata {
   userId?: string;
@@ -76,12 +87,16 @@ export interface AuditMetadata {
   boundTools?: string[];
   toolCallsCount?: number;
   resultCount?: number;
+  attachedCount?: number;
+  skippedCount?: number;
+  operation?: string;
   durationMs?: number;
   grantedScopes?: string[];
   preferences?: {
     gmailEnabled: boolean;
     calendarEnabled: boolean;
     tasksEnabled: boolean;
+    driveEnabled?: boolean;
     familySharedEnabled: boolean;
   };
 }

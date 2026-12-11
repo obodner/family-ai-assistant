@@ -10,6 +10,7 @@ import {OAuth2Client} from "google-auth-library";
 import {z} from "zod";
 import {
   CreateRoutinePayloadSchema,
+  DriveFileIdSchema,
   GoogleOAuthSecret,
   PendingActionTool,
   ProposeResearchPayloadSchema,
@@ -22,6 +23,11 @@ import {
   createPendingAction,
   validateActionPayload,
 } from "../handlers/actions.js";
+import {
+  DRIVE_FILE_SCOPE,
+  listAuthorizedDriveFiles,
+  readAuthorizedDriveFile,
+} from "../handlers/drive.js";
 import {createPendingResearchJob} from "../handlers/research.js";
 import {createUserRoutine} from "../handlers/routines.js";
 import {
@@ -58,6 +64,10 @@ export const ListTasksArgsSchema = z.object({
 
 export const WebSearchArgsSchema = z.object({
   query: z.string().trim().min(2).max(200),
+});
+
+export const ReadDriveFileArgsSchema = z.object({
+  fileId: DriveFileIdSchema,
 });
 
 const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
@@ -305,12 +315,108 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       properties: {},
     },
   },
+  list_drive_files: {
+    name: "list_drive_files",
+    description:
+      "List the Google Sheets, Docs, and Slides inside the user's " +
+      "authorized 'TikTak AI Assistant' Drive workspace.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  read_drive_file: {
+    name: "read_drive_file",
+    description:
+      "Read the text or spreadsheet values of an authorized Google Sheet, " +
+      "Doc, or Slides file by its fileId (from list_drive_files).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        fileId: {type: Type.STRING, description: "Authorized Drive fileId"},
+      },
+      required: ["fileId"],
+    },
+  },
+  propose_create_drive_file: {
+    name: "propose_create_drive_file",
+    description:
+      "Propose creating a new Google Sheet, Doc, or Slides presentation " +
+      "inside the user's 'TikTak AI Assistant' folder. Requires explicit " +
+      "user approval via the confirmation card before writing.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {type: Type.STRING, description: "Title of the new file"},
+        fileType: {
+          type: Type.STRING,
+          enum: ["sheet", "doc", "slides"],
+          description: "Google Workspace file type",
+        },
+        initialContent: {
+          type: Type.STRING,
+          description: "Optional initial text content (for doc or slides)",
+        },
+        initialRows: {
+          type: Type.ARRAY,
+          items: {type: Type.ARRAY, items: {type: Type.STRING}},
+          description:
+            "Optional initial rows for a Google Sheet (array of string rows)",
+        },
+      },
+      required: ["title", "fileType"],
+    },
+  },
+  propose_update_drive_file: {
+    name: "propose_update_drive_file",
+    description:
+      "Propose editing an existing authorized Google Sheet, Doc, or Slides " +
+      "file. Always requires explicit user approval via the confirmation " +
+      "card before writing to Google Drive.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        fileId: {type: Type.STRING, description: "Authorized Drive fileId"},
+        fileName: {type: Type.STRING, description: "File title for preview"},
+        fileType: {
+          type: Type.STRING,
+          enum: ["sheet", "doc", "slides"],
+          description: "File type",
+        },
+        operation: {
+          type: Type.STRING,
+          enum: ["append_rows", "update_range", "append_text", "add_slide"],
+          description:
+            "append_rows/update_range for sheet, append_text for doc, " +
+            "add_slide for slides",
+        },
+        range: {
+          type: Type.STRING,
+          description: "A1 range for sheet operations (e.g. 'Sheet1!A1')",
+        },
+        rows: {
+          type: Type.ARRAY,
+          items: {type: Type.ARRAY, items: {type: Type.STRING}},
+          description: "Rows to append or write for sheet operations",
+        },
+        text: {
+          type: Type.STRING,
+          description: "Text to append to a Doc or body text for a new Slide",
+        },
+        slideTitle: {
+          type: Type.STRING,
+          description: "Title for a newly added Slide",
+        },
+      },
+      required: ["fileId", "fileType", "operation"],
+    },
+  },
 };
 
 const TOOL_REQUIREMENTS: Record<
   string,
   {
-    service: "gmail" | "calendar" | "tasks";
+    service: "gmail" | "calendar" | "tasks" | "drive";
     minLevel: "read" | "act";
     allowedScopes: string[];
   }
@@ -361,18 +467,38 @@ const TOOL_REQUIREMENTS: Record<
     minLevel: "act",
     allowedScopes: ["https://www.googleapis.com/auth/calendar.events"],
   },
+  list_drive_files: {
+    service: "drive",
+    minLevel: "read",
+    allowedScopes: [DRIVE_FILE_SCOPE],
+  },
+  read_drive_file: {
+    service: "drive",
+    minLevel: "read",
+    allowedScopes: [DRIVE_FILE_SCOPE],
+  },
+  propose_create_drive_file: {
+    service: "drive",
+    minLevel: "act",
+    allowedScopes: [DRIVE_FILE_SCOPE],
+  },
+  propose_update_drive_file: {
+    service: "drive",
+    minLevel: "act",
+    allowedScopes: [DRIVE_FILE_SCOPE],
+  },
 };
 
 /**
  * Checks if user's preference level satisfies the tool's minimum level.
  * @param {Partial<UserPreferences>} prefs User preferences.
- * @param {"gmail" | "calendar" | "tasks"} service Target service.
+ * @param {"gmail" | "calendar" | "tasks" | "drive"} service Target service.
  * @param {"read" | "act"} minLevel Required level.
  * @return {boolean} True if enabled at or above minLevel.
  */
 function hasServiceLevel(
   prefs: Partial<UserPreferences>,
-  service: "gmail" | "calendar" | "tasks",
+  service: "gmail" | "calendar" | "tasks" | "drive",
   minLevel: "read" | "act"
 ): boolean {
   if (service === "gmail") {
@@ -381,6 +507,10 @@ function hasServiceLevel(
   }
   if (service === "calendar") {
     const lvl = prefs.calendarLevel ?? (prefs.calendarEnabled ? "read" : "off");
+    return minLevel === "act" ? lvl === "act" : lvl === "read" || lvl === "act";
+  }
+  if (service === "drive") {
+    const lvl = prefs.driveLevel ?? (prefs.driveEnabled ? "read" : "off");
     return minLevel === "act" ? lvl === "act" : lvl === "read" || lvl === "act";
   }
   const lvl = prefs.tasksLevel ?? (prefs.tasksEnabled ? "read" : "off");
@@ -952,6 +1082,41 @@ export async function executeWorkspaceTool(
       status: "executed",
       message: `האירוע "${String(validated.title)}" נוסף ליומן.`,
     });
+  }
+
+  if (toolName === "list_drive_files") {
+    const files = await listAuthorizedDriveFiles(deps.db, userId);
+    const items = files.map((f) => ({
+      fileId: f.fileId,
+      name: f.name,
+      fileType: f.fileType,
+      modifiedTime: f.modifiedTime,
+      webViewLink: f.webViewLink,
+    }));
+    logAction("tool.executed", {userId, toolName, resultCount: items.length});
+    return wrapUntrustedData("gdrive", items);
+  }
+
+  if (toolName === "read_drive_file") {
+    const parsed = ReadDriveFileArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    try {
+      const data = await readAuthorizedDriveFile(
+        deps.db,
+        userId,
+        parsed.data.fileId,
+        accessToken,
+        fetchImpl
+      );
+      logAction("tool.executed", {userId, toolName});
+      return wrapUntrustedData("gdrive", data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "DRIVE_READ_ERROR";
+      logAction("tool.error", {userId, toolName, reason: msg}, "warn");
+      return JSON.stringify({error: msg});
+    }
   }
 
   // list_tasks

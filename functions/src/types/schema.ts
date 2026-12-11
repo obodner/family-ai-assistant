@@ -2,8 +2,8 @@ import {Timestamp} from "firebase-admin/firestore";
 import {z} from "zod";
 
 /**
- * Strictly allowed MVP read-only Google OAuth scopes.
- * Any write or Drive scope is explicitly forbidden.
+ * Strictly allowed Google OAuth scopes.
+ * Broad Drive scopes (drive, drive.readonly) and Gmail writes are forbidden.
  */
 export const ALLOWED_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
@@ -11,6 +11,7 @@ export const ALLOWED_OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/calendar.events",
   "https://www.googleapis.com/auth/tasks.readonly",
   "https://www.googleapis.com/auth/tasks",
+  "https://www.googleapis.com/auth/drive.file",
   "https://www.googleapis.com/auth/userinfo.email",
   "https://www.googleapis.com/auth/userinfo.profile",
   "openid",
@@ -89,9 +90,12 @@ export interface UserPreferences {
   gmailEnabled: boolean;
   calendarEnabled: boolean;
   tasksEnabled: boolean;
+  driveEnabled?: boolean;
   gmailLevel?: ReadOnlyLevel;
   calendarLevel?: ReadActLevel;
   tasksLevel?: ReadActLevel;
+  driveLevel?: ReadActLevel;
+  driveWorkspaceFolderId?: string;
   voiceEnabled?: boolean;
   memoryEnabled?: boolean;
   chatRetentionDays?: ChatRetentionDays;
@@ -103,9 +107,12 @@ export const UserPreferencesSchema = z.object({
   gmailEnabled: z.boolean().default(false),
   calendarEnabled: z.boolean().default(false),
   tasksEnabled: z.boolean().default(false),
+  driveEnabled: z.boolean().default(false),
   gmailLevel: ReadOnlyLevelSchema.optional(),
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
+  driveLevel: ReadActLevelSchema.optional(),
+  driveWorkspaceFolderId: z.string().min(5).max(128).optional(),
   voiceEnabled: z.boolean().default(true),
   memoryEnabled: z.boolean().default(true),
   chatRetentionDays: ChatRetentionDaysSchema.default(90),
@@ -286,9 +293,11 @@ export const UpdatePreferencesRequestSchema = z.object({
   gmailEnabled: z.boolean().optional(),
   calendarEnabled: z.boolean().optional(),
   tasksEnabled: z.boolean().optional(),
+  driveEnabled: z.boolean().optional(),
   gmailLevel: ReadOnlyLevelSchema.optional(),
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
+  driveLevel: ReadActLevelSchema.optional(),
   voiceEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   chatRetentionDays: ChatRetentionDaysSchema.optional(),
@@ -302,6 +311,8 @@ export const PendingActionToolSchema = z.enum([
   "create_event",
   "update_event",
   "save_memory",
+  "create_drive_file",
+  "update_drive_file",
 ]);
 export type PendingActionTool = z.infer<typeof PendingActionToolSchema>;
 
@@ -556,4 +567,69 @@ export interface UserMemoryDoc {
   source: "user_explicit";
   createdAt: Timestamp;
   updatedAt: Timestamp;
+}
+
+export const DRIVE_MIME_FOLDER = "application/vnd.google-apps.folder";
+export const DRIVE_MIME_SHEET = "application/vnd.google-apps.spreadsheet";
+export const DRIVE_MIME_DOC = "application/vnd.google-apps.document";
+export const DRIVE_MIME_SLIDES = "application/vnd.google-apps.presentation";
+
+export const ALLOWED_DRIVE_MIMES = [
+  DRIVE_MIME_SHEET,
+  DRIVE_MIME_DOC,
+  DRIVE_MIME_SLIDES,
+] as const;
+
+export type AllowedDriveMime = (typeof ALLOWED_DRIVE_MIMES)[number];
+
+export const DriveFileTypeSchema = z.enum(["sheet", "doc", "slides"]);
+export type DriveFileType = z.infer<typeof DriveFileTypeSchema>;
+
+export const DriveFileIdSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9_-]{5,128}$/, "Invalid Drive fileId");
+
+export const AttachDriveFilesRequestSchema = z.object({
+  fileIds: z.array(DriveFileIdSchema).min(1).max(20),
+});
+
+export const CreateDriveFilePayloadSchema = z.object({
+  title: z.string().trim().min(1).max(150),
+  fileType: DriveFileTypeSchema,
+  initialContent: z.string().trim().max(15000).optional(),
+  initialRows: z
+    .array(z.array(z.string().max(500)).max(20))
+    .max(50)
+    .optional(),
+});
+
+export const UpdateDriveFilePayloadSchema = z.object({
+  fileId: DriveFileIdSchema,
+  fileName: z.string().trim().min(1).max(150).optional(),
+  fileType: DriveFileTypeSchema,
+  operation: z.enum([
+    "append_rows",
+    "update_range",
+    "append_text",
+    "add_slide",
+  ]),
+  range: z.string().trim().min(1).max(100).optional(),
+  rows: z.array(z.array(z.string().max(500)).max(20)).max(50).optional(),
+  text: z.string().trim().min(1).max(10000).optional(),
+  slideTitle: z.string().trim().min(1).max(200).optional(),
+});
+
+/**
+ * Firestore document: users/{userId}/drive_files/{fileId}
+ * Owner read, Admin SDK write-only.
+ */
+export interface UserDriveFileDoc {
+  fileId: string;
+  name: string;
+  mimeType: AllowedDriveMime;
+  fileType: DriveFileType;
+  webViewLink: string;
+  modifiedTime: string;
+  source: "picked" | "created";
+  addedAt: Timestamp;
 }

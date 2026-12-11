@@ -5,6 +5,7 @@ import {Request} from "firebase-functions/v2/https";
 import {Response} from "express";
 import {
   CompleteTaskPayloadSchema,
+  CreateDriveFilePayloadSchema,
   CreateEventPayloadSchema,
   CreateTaskPayloadSchema,
   GoogleOAuthSecret,
@@ -12,12 +13,18 @@ import {
   PendingActionTool,
   SaveMemoryPayloadSchema,
   SessionMessage,
+  UpdateDriveFilePayloadSchema,
   UpdateEventPayloadSchema,
   UserPreferences,
 } from "../types/schema.js";
 import {logAction} from "../utils/auditLog.js";
 import {decryptToken, KmsClientLike} from "../utils/kms.js";
 import {sanitizeError} from "../utils/sanitize.js";
+import {
+  DRIVE_FILE_SCOPE,
+  executeCreateDriveFile,
+  executeUpdateDriveFile,
+} from "./drive.js";
 import {saveUserMemory} from "./memories.js";
 import {
   getAllowedOrigins,
@@ -82,6 +89,14 @@ export function validateActionPayload(
   }
   if (toolName === "save_memory") {
     const r = SaveMemoryPayloadSchema.safeParse(raw);
+    return r.success ? (r.data as Record<string, unknown>) : null;
+  }
+  if (toolName === "create_drive_file") {
+    const r = CreateDriveFilePayloadSchema.safeParse(raw);
+    return r.success ? (r.data as Record<string, unknown>) : null;
+  }
+  if (toolName === "update_drive_file") {
+    const r = UpdateDriveFilePayloadSchema.safeParse(raw);
     return r.success ? (r.data as Record<string, unknown>) : null;
   }
   return null;
@@ -210,12 +225,18 @@ async function executeApprovedGoogleWrite(
   }
 
   const isTask = toolName === "create_task" || toolName === "complete_task";
-  const requiredScope = isTask ?
-    "https://www.googleapis.com/auth/tasks" :
-    "https://www.googleapis.com/auth/calendar.events";
-  const levelOk = isTask ?
-    prefs.tasksLevel === "act" :
-    prefs.calendarLevel === "act";
+  const isDrive =
+    toolName === "create_drive_file" || toolName === "update_drive_file";
+  const requiredScope = isDrive ?
+    DRIVE_FILE_SCOPE :
+    isTask ?
+      "https://www.googleapis.com/auth/tasks" :
+      "https://www.googleapis.com/auth/calendar.events";
+  const levelOk = isDrive ?
+    prefs.driveLevel === "act" :
+    isTask ?
+      prefs.tasksLevel === "act" :
+      prefs.calendarLevel === "act";
 
   if (!levelOk || !secret.scopes.includes(requiredScope as never)) {
     throw new Error("TOOL_NOT_AUTHORIZED");
@@ -293,6 +314,37 @@ async function executeApprovedGoogleWrite(
     );
     if (!r.ok) throw new Error(`CALENDAR_HTTP_${r.status}`);
     return `האירוע "${String(payload.title)}" נוסף ליומן.`;
+  }
+
+  if (toolName === "create_drive_file") {
+    const created = await executeCreateDriveFile(
+      deps.db,
+      userId,
+      accessToken,
+      payload,
+      fetchImpl,
+      deps.nowMs ? deps.nowMs() : Date.now(),
+      prefs.driveWorkspaceFolderId
+    );
+    return (
+      `הקובץ "${created.name}" נוצר בתיקיית TikTak AI Assistant.\n` +
+      `פתח ב-Google: ${created.webViewLink}`
+    );
+  }
+
+  if (toolName === "update_drive_file") {
+    const updated = await executeUpdateDriveFile(
+      deps.db,
+      userId,
+      accessToken,
+      payload,
+      fetchImpl,
+      deps.nowMs ? deps.nowMs() : Date.now()
+    );
+    return (
+      `הקובץ "${updated.name}" עודכן בהצלחה.\n` +
+      `פתח ב-Google: ${updated.webViewLink}`
+    );
   }
 
   // update_event

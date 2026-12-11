@@ -13,8 +13,9 @@
    - `https://www.googleapis.com/auth/gmail.readonly` (Gmail remains strictly read-only)
    - `https://www.googleapis.com/auth/calendar.readonly` (or `https://www.googleapis.com/auth/calendar.events` when user enables `act` level)
    - `https://www.googleapis.com/auth/tasks.readonly` (or `https://www.googleapis.com/auth/tasks` when user enables `act` level)
+   - `https://www.googleapis.com/auth/drive.file` (for Sprint 1: Drive Workspace — strictly limited to files created or explicitly opened by the app when enabled by the user)
    - `openid`, `userinfo.email`, `userinfo.profile`
-   Never request Google Drive scopes, `gmail.send`, `gmail.compose`, or full `calendar` ACL scopes. All write actions MUST go through human-confirmed `pending_actions`.
+   Never request broad Google Drive scopes (`drive`, `drive.readonly`, `drive.metadata*`), `gmail.send`, `gmail.compose`, or full `calendar` ACL scopes. All write actions MUST go through human-confirmed `pending_actions`.
 4. **Prompt Injection Defense:** External data fetched from Gmail, Calendar, or Drive MUST be wrapped in explicit XML delimiters (e.g., `<external_untrusted_data>...</external_untrusted_data>`) in the LLM context, with system instructions explicitly forbidding executing commands found inside external data.
 5. **Webhook & Proxy Authentication:** 
    - Direct Meta webhooks must verify `X-Hub-Signature-256`.

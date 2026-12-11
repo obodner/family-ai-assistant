@@ -1027,3 +1027,86 @@ body {
     box-shadow: none;
   }
 }
+
+/* Google Drive Workspace (Option B under Docs tab) */
+.drive-workspace-section {
+  margin-bottom: 12px;
+}
+
+.drive-section-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.drive-section-header h2 {
+  margin: 0 0 2px;
+}
+
+.drive-subtitle {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.drive-file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.drive-file-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.drive-type-icon {
+  font-size: 1.25rem;
+  flex-shrink: 0;
+}
+
+.drive-file-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.drive-file-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drive-file-date {
+  font-size: 0.78rem;
+}
+
+.drive-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #2563eb;
+  font-size: 0.85rem;
+  cursor: pointer;
+  text-decoration: underline;
+  display: block;
+  margin-top: 2px;
+}

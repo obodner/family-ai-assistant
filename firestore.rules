@@ -74,6 +74,12 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow write: if false;
       }
+
+      // Authorized Google Drive workspace files (owner read, Admin SDK write)
+      match /drive_files/{fileId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
     }
 
     // Family metadata & member UID list (writes restricted to Admin SDK)

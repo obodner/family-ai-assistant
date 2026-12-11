@@ -83,11 +83,17 @@
   const levelGmail = document.getElementById("level-gmail");
   const levelCalendar = document.getElementById("level-calendar");
   const levelTasks = document.getElementById("level-tasks");
+  const levelDrive = document.getElementById("level-drive");
   const grantedGmailEl = document.getElementById("granted-gmail");
   const grantedCalEl = document.getElementById("granted-calendar");
   const grantedTasksEl = document.getElementById("granted-tasks");
+  const grantedDriveEl = document.getElementById("granted-drive");
   const upgradeCalLink = document.getElementById("upgrade-cal-link");
   const upgradeTasksLink = document.getElementById("upgrade-tasks-link");
+  const upgradeDriveLink = document.getElementById("upgrade-drive-link");
+  const manageDriveFilesLink = document.getElementById("manage-drive-files-link");
+  const driveAddFileBtn = document.getElementById("drive-add-file-btn");
+  const driveFilesListEl = document.getElementById("drive-files-list");
   const toggleVoice = document.getElementById("toggle-voice");
   const toggleMemory = document.getElementById("toggle-memory");
   const toggleFamily = document.getElementById("toggle-family");
@@ -523,6 +529,41 @@
     if (act.toolName === "save_memory" && p.text) {
       lines.push(`לשמור בזיכרון: ${p.text}`);
     }
+    if (act.toolName === "create_drive_file") {
+      const typeNames = {
+        sheet: "Google Sheet (גיליון)",
+        doc: "Google Doc (מסמך)",
+        slides: "Google Slides (מצגת)",
+      };
+      if (p.fileType) lines.push(`סוג קובץ: ${typeNames[p.fileType] || p.fileType}`);
+      if (p.initialContent) {
+        lines.push(`תוכן התחלתי: ${String(p.initialContent).slice(0, 200)}`);
+      }
+      if (Array.isArray(p.initialRows) && p.initialRows.length > 0) {
+        lines.push(
+          `שורות התחלתיות (${p.initialRows.length}): ` +
+            p.initialRows.slice(0, 3).map((r) => r.join(" | ")).join(" ; ")
+        );
+      }
+    }
+    if (act.toolName === "update_drive_file") {
+      if (p.fileName) lines.push(`קובץ: ${p.fileName}`);
+      const opNames = {
+        append_rows: "הוספת שורות לגיליון",
+        update_range: "עדכון טווח בגיליון",
+        append_text: "הוספת טקסט למסמך",
+        add_slide: "הוספת שקופית למצגת",
+      };
+      if (p.operation) lines.push(`פעולה: ${opNames[p.operation] || p.operation}`);
+      if (p.range) lines.push(`טווח: ${p.range}`);
+      if (Array.isArray(p.rows) && p.rows.length > 0) {
+        lines.push(
+          `שורות: ${p.rows.slice(0, 3).map((r) => r.join(" | ")).join(" ; ")}`
+        );
+      }
+      if (p.slideTitle) lines.push(`כותרת שקופית: ${p.slideTitle}`);
+      if (p.text) lines.push(`תוכן: ${String(p.text).slice(0, 250)}`);
+    }
     return lines.join("\n");
   }
 
@@ -640,6 +681,8 @@
         create_event: "אישור יצירת אירוע ביומן",
         update_event: "אישור עדכון אירוע ביומן",
         save_memory: "שמירה בזיכרון האישי",
+        create_drive_file: "אישור יצירת קובץ ב-Google Drive",
+        update_drive_file: "אישור עדכון קובץ ב-Google Drive",
       };
       title.textContent = labels[act.toolName] || "אישור פעולה";
       card.appendChild(title);
@@ -934,11 +977,21 @@
     }
     userPhoneEl.textContent = data.maskedPhone ? `(${data.maskedPhone})` : "";
 
-    const gl = data.grantedLevels || {gmail: "off", calendar: "off", tasks: "off"};
+    const gl = data.grantedLevels || {
+      gmail: "off",
+      calendar: "off",
+      tasks: "off",
+      drive: "off",
+    };
     const lvlNames = {off: "לא אושר", read: "קריאה", act: "קריאה + כתיבה"};
     grantedGmailEl.textContent = `אושר ב-Google: ${lvlNames[gl.gmail] || "לא אושר"}`;
     grantedCalEl.textContent = `אושר ב-Google: ${lvlNames[gl.calendar] || "לא אושר"}`;
     grantedTasksEl.textContent = `אושר ב-Google: ${lvlNames[gl.tasks] || "לא אושר"}`;
+    if (grantedDriveEl) {
+      grantedDriveEl.textContent = `אושר ב-Google: ${
+        gl.drive === "act" ? "תיקיית העוזר (drive.file)" : "לא אושר"
+      }`;
+    }
 
     isGoogleConnected = Boolean(data.googleConnected);
     if (data.googleConnected) {
@@ -960,6 +1013,9 @@
     levelGmail.value = data.preferences.gmailLevel || "off";
     levelCalendar.value = data.preferences.calendarLevel || "off";
     levelTasks.value = data.preferences.tasksLevel || "off";
+    if (levelDrive) {
+      levelDrive.value = data.preferences.driveLevel || "off";
+    }
     if (toggleVoice) {
       toggleVoice.checked = data.preferences.voiceEnabled !== false;
     }
@@ -977,13 +1033,228 @@
 
     upgradeCalLink.classList.toggle("hidden", gl.calendar === "act");
     upgradeTasksLink.classList.toggle("hidden", gl.tasks === "act");
+    if (upgradeDriveLink) {
+      upgradeDriveLink.classList.toggle("hidden", gl.drive === "act");
+    }
+    if (manageDriveFilesLink) {
+      manageDriveFilesLink.classList.toggle("hidden", gl.drive !== "act");
+    }
 
     const hasExcessScope =
       (gl.calendar === "act" && levelCalendar.value !== "act") ||
-      (gl.tasks === "act" && levelTasks.value !== "act");
+      (gl.tasks === "act" && levelTasks.value !== "act") ||
+      (gl.drive === "act" && levelDrive && levelDrive.value === "off");
     reduceBtn.classList.toggle("hidden", !hasExcessScope);
 
     await loadChatHistory();
+  }
+
+  async function loadDriveFiles() {
+    if (!driveFilesListEl) return;
+    const res = await fetch("/assistant/api/drive/files", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    driveFilesListEl.textContent = "";
+
+    if (driveAddFileBtn) {
+      driveAddFileBtn.classList.toggle("hidden", !data.driveConnected);
+    }
+
+    if (!data.driveConnected) {
+      const wrap = document.createElement("div");
+      wrap.className = "muted";
+      const p = document.createElement("p");
+      p.textContent =
+        "גישה לתיקיית Google Drive עדיין לא אושרה. ניתן לאשר גישה מוגבלת לתיקיית העוזר בלבד (drive.file) בהגדרות.";
+      const link = document.createElement("a");
+      link.href = "/assistant/oauth/start?upgrade=drive_file";
+      link.className = "btn btn-sm primary";
+      link.textContent = "חבר תיקיית Google Drive";
+      wrap.appendChild(p);
+      wrap.appendChild(link);
+      driveFilesListEl.appendChild(wrap);
+      return;
+    }
+
+    if (!data.files || data.files.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent =
+        "אין קבצי Google Drive מורשים עדיין. בקש/י בצ׳אט ליצור קובץ חדש או לחץ/י על \"+ הוסף קובץ לעוזר\".";
+      driveFilesListEl.appendChild(empty);
+      return;
+    }
+
+    const icons = {sheet: "📊", doc: "📝", slides: "📽️"};
+    for (const f of data.files) {
+      const row = document.createElement("div");
+      row.className = "drive-file-item";
+
+      const meta = document.createElement("div");
+      meta.className = "drive-file-meta";
+
+      const icon = document.createElement("span");
+      icon.className = "drive-type-icon";
+      icon.textContent = icons[f.fileType] || "📄";
+
+      const txt = document.createElement("div");
+      txt.className = "drive-file-text";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "drive-file-name";
+      nameEl.textContent = f.name;
+
+      const dateEl = document.createElement("span");
+      dateEl.className = "muted drive-file-date";
+      const ms = Date.parse(f.modifiedTime);
+      dateEl.textContent = Number.isNaN(ms) ? "" : `עודכן: ${formatDateLabel(ms)}`;
+
+      txt.appendChild(nameEl);
+      txt.appendChild(dateEl);
+      meta.appendChild(icon);
+      meta.appendChild(txt);
+
+      const actions = document.createElement("div");
+      actions.className = "drive-file-actions";
+
+      if (f.webViewLink && /^https:\/\//.test(f.webViewLink)) {
+        const openLink = document.createElement("a");
+        openLink.className = "btn btn-sm ghost";
+        openLink.href = f.webViewLink;
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        openLink.textContent = "פתח ב-Google ↗";
+        actions.appendChild(openLink);
+      }
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "btn btn-sm danger";
+      rmBtn.textContent = "הסר";
+      rmBtn.addEventListener("click", async () => {
+        rmBtn.disabled = true;
+        const delRes = await fetch(
+          `/assistant/api/drive/files/${encodeURIComponent(f.fileId)}`,
+          {method: "DELETE", credentials: "same-origin"}
+        );
+        if (delRes.ok) {
+          showBanner("הגישה לקובץ הוסרה (הקובץ המקורי נשאר ב-Drive שלך).", false);
+          await loadDriveFiles();
+        } else {
+          rmBtn.disabled = false;
+          showBanner("שגיאה בהסרת הקובץ.", true);
+        }
+      });
+      actions.appendChild(rmBtn);
+
+      row.appendChild(meta);
+      row.appendChild(actions);
+      driveFilesListEl.appendChild(row);
+    }
+  }
+
+  async function openGoogleDrivePicker() {
+    if (!driveAddFileBtn) return;
+    driveAddFileBtn.disabled = true;
+    try {
+      const tokenRes = await fetch("/assistant/api/drive/picker-token", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      if (!tokenRes.ok) {
+        const err = await tokenRes.json().catch(() => ({}));
+        showBanner(
+          err.error === "DRIVE_SCOPE_MISSING" ?
+            "יש לאשר גישה ל-Google Drive בהגדרות תחילה." :
+            "לא ניתן לפתוח את Google Picker כרגע.",
+          true
+        );
+        return;
+      }
+      const {accessToken, apiKey, appId} = await tokenRes.json();
+
+      if (!window.gapi) {
+        showBanner("ספריית Google Picker עדיין בטעינה, נסה/י שוב בעוד רגע.", true);
+        return;
+      }
+
+      await new Promise((resolve, reject) => {
+        window.gapi.load("picker", {
+          callback: resolve,
+          onerror: reject,
+        });
+      });
+
+      const view = new window.google.picker.DocsView()
+        .setIncludeFolders(false)
+        .setMimeTypes(
+          "application/vnd.google-apps.spreadsheet," +
+            "application/vnd.google-apps.document," +
+            "application/vnd.google-apps.presentation"
+        );
+
+      const picker = new window.google.picker.PickerBuilder()
+        .enableFeature(window.google.picker.Feature.MULTISELECT_ENABLED)
+        .setAppId(appId)
+        .setOAuthToken(accessToken)
+        .setDeveloperKey(apiKey)
+        .addView(view)
+        .setCallback(async (pickData) => {
+          if (
+            pickData.action !== window.google.picker.Action.PICKED ||
+            !Array.isArray(pickData.docs) ||
+            pickData.docs.length === 0
+          ) {
+            return;
+          }
+          const fileIds = pickData.docs
+            .map((d) => d.id)
+            .filter((id) => typeof id === "string" && id.length >= 5);
+          if (fileIds.length === 0) return;
+
+          const attachRes = await fetch("/assistant/api/drive/files/attach", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({fileIds}),
+          });
+          if (attachRes.ok) {
+            const attachedData = await attachRes.json();
+            const count = (attachedData.attached || []).length;
+            showBanner(
+              count > 0 ?
+                `${count} קבצים נוספו לתיקיית העוזר בהצלחה.` :
+                "לא נוספו קבצים נתמכים (Sheets / Docs / Slides בלבד).",
+              count === 0
+            );
+            await loadDriveFiles();
+          } else {
+            showBanner("שגיאה בצירוף הקבצים לתיקיית העוזר.", true);
+          }
+        })
+        .build();
+
+      picker.setVisible(true);
+    } catch {
+      showBanner("שגיאה בפתיחת Google Picker.", true);
+    } finally {
+      driveAddFileBtn.disabled = false;
+    }
+  }
+
+  if (driveAddFileBtn) {
+    driveAddFileBtn.addEventListener("click", () => {
+      openGoogleDrivePicker();
+    });
+  }
+
+  if (manageDriveFilesLink) {
+    manageDriveFilesLink.addEventListener("click", () => {
+      tabDocs.click();
+    });
   }
 
   async function loadDocumentsList() {
@@ -1310,7 +1581,7 @@
     settingsCard.classList.add("hidden");
     docsListView.classList.remove("hidden");
     docViewer.classList.add("hidden");
-    await loadDocumentsList();
+    await Promise.all([loadDriveFiles(), loadDocumentsList()]);
   });
 
   tabSettings.addEventListener("click", async () => {
@@ -1957,6 +2228,7 @@
         gmailLevel: levelGmail.value,
         calendarLevel: levelCalendar.value,
         tasksLevel: levelTasks.value,
+        driveLevel: levelDrive ? levelDrive.value : "off",
         voiceEnabled: toggleVoice ? toggleVoice.checked : true,
         memoryEnabled: toggleMemory ? toggleMemory.checked : true,
         chatRetentionDays: chatRetentionSelect ?
