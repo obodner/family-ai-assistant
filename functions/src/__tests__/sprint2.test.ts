@@ -11,10 +11,12 @@ vi.mock("firebase-functions/logger", () => ({
 
 import {
   handleChatCancel,
+  handleChatClear,
   handleChatHistoryGet,
   handleChatPost,
   handlePushSubscribe,
   processAssistantTurn,
+  pruneMessagesByRetention,
 } from "../handlers/chat.js";
 import {
   handleGoogleSignIn,
@@ -780,4 +782,64 @@ describe("Sprint 2: PWA Chat API, eu Vertex Worker & Session Lifecycle", () => {
         "הבקשה בוטלה."
       );
     });
+
+  it("prunes chat by retentionDays and clears chat via DELETE", async () => {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const msgs = [
+      {
+        role: "user" as const,
+        content: "old",
+        timestamp: Timestamp.fromMillis(NOW_MS - 40 * dayMs),
+      },
+      {
+        role: "model" as const,
+        content: "recent",
+        timestamp: Timestamp.fromMillis(NOW_MS - 2 * dayMs),
+      },
+    ];
+    expect(pruneMessagesByRetention(msgs, 30, NOW_MS)).toHaveLength(1);
+    expect(pruneMessagesByRetention(msgs, 0, NOW_MS)).toHaveLength(2);
+
+    const {db, store} = createInMemoryDb();
+    const rawSession = "r".repeat(40);
+    store.set(`web_sessions/${sha256Hex(rawSession)}`, {
+      userId: "userR",
+      expiresAt: Timestamp.fromMillis(NOW_MS + 10 * dayMs),
+      lastAuthAt: Timestamp.fromMillis(NOW_MS),
+      createdAt: Timestamp.fromMillis(NOW_MS),
+    });
+    store.set("users/userR/config/preferences", {chatRetentionDays: 30});
+    store.set("users/userR/sessions/active", {
+      messages: msgs,
+      expiresAt: Timestamp.fromMillis(NOW_MS + 10 * dayMs),
+    });
+
+    const getRes = createMockRes();
+    await handleChatHistoryGet(
+      createMockReq({
+        method: "GET",
+        headers: {Cookie: `__session=${rawSession}`},
+      }),
+      getRes as unknown as Response,
+      {db: db as never, allowedOrigins: [PORTAL_ORIGIN], nowMs: () => NOW_MS}
+    );
+    expect(getRes.statusCode).toBe(200);
+    const getBody = getRes.body as {messages: Array<{content: string}>};
+    expect(getBody.messages.map((m) => m.content)).toEqual(["recent"]);
+
+    const delRes = createMockRes();
+    await handleChatClear(
+      createMockReq({
+        method: "DELETE",
+        headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+      }),
+      delRes as unknown as Response,
+      {db: db as never, allowedOrigins: [PORTAL_ORIGIN], nowMs: () => NOW_MS}
+    );
+    expect(delRes.statusCode).toBe(200);
+    const cleared = store.get("users/userR/sessions/active") as {
+      messages: unknown[];
+    };
+    expect(cleared.messages).toEqual([]);
+  });
 });

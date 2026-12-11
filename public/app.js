@@ -91,6 +91,8 @@
   const toggleVoice = document.getElementById("toggle-voice");
   const toggleMemory = document.getElementById("toggle-memory");
   const toggleFamily = document.getElementById("toggle-family");
+  const chatRetentionSelect = document.getElementById("chat-retention-select");
+  const chatClearBtn = document.getElementById("chat-clear-btn");
   const prefsFeedbackEl = document.getElementById("prefs-feedback");
   const routinesListEl = document.getElementById("routines-list");
   const memoryAddInput = document.getElementById("memory-add-input");
@@ -103,7 +105,6 @@
   let pollTimer = null;
   let pollGeneration = 0;
   let pollAbortController = null;
-  let workingStatusTimer = null;
   let historyLoadInFlight = null;
   let lastVisibilityLoadMs = 0;
   let lastServerTimestampMs = 0;
@@ -707,10 +708,6 @@
   function removeAssistantWorkingBubble() {
     isAssistantWorking = false;
     updateComposerState();
-    if (workingStatusTimer) {
-      clearTimeout(workingStatusTimer);
-      workingStatusTimer = null;
-    }
     const workingEl = document.getElementById("assistant-working-bubble");
     if (workingEl) workingEl.remove();
     const ackEl = document.getElementById("temp-ack-badge");
@@ -722,14 +719,11 @@
     updateComposerState();
     const existing = document.getElementById("assistant-working-bubble");
     if (existing) existing.remove();
-    if (workingStatusTimer) {
-      clearTimeout(workingStatusTimer);
-      workingStatusTimer = null;
-    }
 
     const bubble = document.createElement("div");
     bubble.id = "assistant-working-bubble";
     bubble.className = "msg-bubble model typing-bubble";
+    bubble.setAttribute("aria-label", "מעבד את הבקשה");
 
     const dots = document.createElement("span");
     dots.className = "typing-dots";
@@ -738,19 +732,8 @@
     }
     bubble.appendChild(dots);
 
-    const label = document.createElement("span");
-    label.className = "typing-label";
-    label.textContent = "מעבד את הבקשה...";
-    bubble.appendChild(label);
-
     chatMessagesEl.appendChild(bubble);
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
-
-    workingStatusTimer = setTimeout(() => {
-      if (document.body.contains(label)) {
-        label.textContent = "עדיין עובד על זה...";
-      }
-    }, 12000);
   }
 
   function stopReplyPolling() {
@@ -983,6 +966,13 @@
     if (toggleMemory) {
       toggleMemory.checked = data.preferences.memoryEnabled !== false;
     }
+    if (chatRetentionSelect) {
+      const days = data.preferences.chatRetentionDays;
+      chatRetentionSelect.value =
+        days === 0 || days === 7 || days === 30 || days === 90 ?
+          String(days) :
+          "90";
+    }
     toggleFamily.checked = Boolean(data.preferences.familySharedEnabled);
 
     upgradeCalLink.classList.toggle("hidden", gl.calendar === "act");
@@ -1166,6 +1156,28 @@
       if (r.ok) {
         showPrefsFeedback("כל הזיכרון האישי נמחק.", false);
         await loadMemories();
+      }
+    });
+  }
+
+  if (chatClearBtn) {
+    chatClearBtn.addEventListener("click", async () => {
+      if (
+        !window.confirm(
+          "למחוק את כל היסטוריית הצ׳אט? מסמכים וזיכרון אישי לא יימחקו."
+        )
+      ) {
+        return;
+      }
+      const r = await fetch("/assistant/api/chat", {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      if (r.ok) {
+        renderMessages([]);
+        showPrefsFeedback("היסטוריית הצ׳אט נוקתה.", false);
+      } else {
+        showPrefsFeedback("ניקוי הצ׳אט נכשל.", true);
       }
     });
   }
@@ -1516,8 +1528,10 @@
           } else {
             showBanner("לא זוהה דיבור בהקלטה.", true);
           }
+        } else if (r.status === 429) {
+          showBanner("חרגת מהמכסה היומית לתמלול קולי (30 דקות ביום).", true);
         } else {
-          showBanner("התמלול נכשל או חרגת מהמכסה היומית.", true);
+          showBanner("התמלול נכשל. נסה שוב.", true);
         }
       };
 
@@ -1945,6 +1959,9 @@
         tasksLevel: levelTasks.value,
         voiceEnabled: toggleVoice ? toggleVoice.checked : true,
         memoryEnabled: toggleMemory ? toggleMemory.checked : true,
+        chatRetentionDays: chatRetentionSelect ?
+          Number(chatRetentionSelect.value) :
+          90,
         familySharedEnabled: toggleFamily.checked,
       }),
     });

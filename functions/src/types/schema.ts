@@ -74,6 +74,14 @@ export type ReadOnlyLevel = z.infer<typeof ReadOnlyLevelSchema>;
 export const ReadActLevelSchema = z.enum(["off", "read", "act"]);
 export type ReadActLevel = z.infer<typeof ReadActLevelSchema>;
 
+export const ChatRetentionDaysSchema = z.union([
+  z.literal(0),
+  z.literal(7),
+  z.literal(30),
+  z.literal(90),
+]);
+export type ChatRetentionDays = z.infer<typeof ChatRetentionDaysSchema>;
+
 /**
  * Firestore document: users/{userId}/config/preferences
  */
@@ -86,6 +94,7 @@ export interface UserPreferences {
   tasksLevel?: ReadActLevel;
   voiceEnabled?: boolean;
   memoryEnabled?: boolean;
+  chatRetentionDays?: ChatRetentionDays;
   familySharedEnabled: boolean;
   systemPromptCustom?: string;
 }
@@ -99,6 +108,7 @@ export const UserPreferencesSchema = z.object({
   tasksLevel: ReadActLevelSchema.optional(),
   voiceEnabled: z.boolean().default(true),
   memoryEnabled: z.boolean().default(true),
+  chatRetentionDays: ChatRetentionDaysSchema.default(90),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
@@ -281,6 +291,7 @@ export const UpdatePreferencesRequestSchema = z.object({
   tasksLevel: ReadActLevelSchema.optional(),
   voiceEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
+  chatRetentionDays: ChatRetentionDaysSchema.optional(),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
 });
@@ -301,7 +312,7 @@ export const CreateTaskPayloadSchema = z.object({
 });
 
 export const CompleteTaskPayloadSchema = z.object({
-  taskId: z.string().regex(/^[a-zA-Z0-9_-]{2,128}$/),
+  taskId: z.string().regex(/^[a-zA-Z0-9_=-]{2,128}$/),
   title: z.string().trim().max(200).optional(),
 });
 

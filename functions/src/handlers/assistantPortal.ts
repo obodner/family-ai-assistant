@@ -1,13 +1,13 @@
-import express, {Request as ExpressRequest, Response} from "express";
-import {getApps, initializeApp} from "firebase-admin/app";
-import {Firestore, getFirestore} from "firebase-admin/firestore";
+import express, { Request as ExpressRequest, Response } from "express";
+import { getApps, initializeApp } from "firebase-admin/app";
+import { Firestore, getFirestore } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
-import {defineSecret} from "firebase-functions/params";
-import {onDocumentUpdated} from "firebase-functions/v2/firestore";
-import {onRequest, Request} from "firebase-functions/v2/https";
-import {onSchedule} from "firebase-functions/v2/scheduler";
-import {onTaskDispatched} from "firebase-functions/v2/tasks";
-import {getFunctions} from "firebase-admin/functions";
+import { defineSecret } from "firebase-functions/params";
+import { onDocumentUpdated } from "firebase-functions/v2/firestore";
+import { onRequest, Request } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { getFunctions } from "firebase-admin/functions";
 import {
   Family,
   GoogleOAuthSecret,
@@ -15,8 +15,8 @@ import {
   UserPreferences,
   UserProfile,
 } from "../types/schema.js";
-import {logAction} from "../utils/auditLog.js";
-import {sanitizeError} from "../utils/sanitize.js";
+import { logAction } from "../utils/auditLog.js";
+import { sanitizeError } from "../utils/sanitize.js";
 import {
   getAllowedOrigins,
   GoogleSignInDeps,
@@ -37,6 +37,7 @@ import {
 import {
   ChatDeps,
   handleChatCancel,
+  handleChatClear,
   handleChatHistoryGet,
   handleChatPost,
   handlePushSubscribe,
@@ -73,7 +74,7 @@ import {
   RoutineTaskPayload,
   runRoutineSchedulerTick,
 } from "./routines.js";
-import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
+import { handleVoiceTranscribe, VoiceDeps } from "./voice.js";
 import {
   buildGoogleOAuthClient,
   disconnectUserGoogleAccount,
@@ -131,13 +132,13 @@ export async function handleGetPreferences(
   deps: MagicLinkDeps
 ): Promise<void> {
   if (req.method !== "GET") {
-    res.status(405).json({error: "Method Not Allowed"});
+    res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   const session = await resolveSession(req, deps);
   if (!session) {
-    res.status(401).json({error: "Unauthorized"});
+    res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
@@ -149,7 +150,7 @@ export async function handleGetPreferences(
   ]);
 
   if (!userSnap.exists) {
-    res.status(404).json({error: "User not found"});
+    res.status(404).json({ error: "User not found" });
     return;
   }
 
@@ -166,13 +167,13 @@ export async function handleGetPreferences(
   const grantedCal = granted.has(
     "https://www.googleapis.com/auth/calendar.events"
   ) ? "act" : (granted.has(
-      "https://www.googleapis.com/auth/calendar.readonly"
-    ) ? "read" : "off");
+    "https://www.googleapis.com/auth/calendar.readonly"
+  ) ? "read" : "off");
   const grantedTasks = granted.has(
     "https://www.googleapis.com/auth/tasks"
   ) ? "act" : (granted.has(
-      "https://www.googleapis.com/auth/tasks.readonly"
-    ) ? "read" : "off");
+    "https://www.googleapis.com/auth/tasks.readonly"
+  ) ? "read" : "off");
 
   const gmailLevel = prefs.gmailLevel ?? (prefs.gmailEnabled ? "read" : "off");
   const calendarLevel =
@@ -199,6 +200,7 @@ export async function handleGetPreferences(
       tasksLevel,
       voiceEnabled: prefs.voiceEnabled ?? true,
       memoryEnabled: prefs.memoryEnabled ?? true,
+      chatRetentionDays: prefs.chatRetentionDays ?? 90,
       familySharedEnabled: prefs.familySharedEnabled ?? false,
       systemPromptCustom: prefs.systemPromptCustom ?? "",
     },
@@ -221,24 +223,24 @@ export async function handleUpdatePreferences(
   deps: MagicLinkDeps
 ): Promise<void> {
   if (req.method !== "POST") {
-    res.status(405).json({error: "Method Not Allowed"});
+    res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
-    res.status(403).json({error: "Forbidden"});
+    res.status(403).json({ error: "Forbidden" });
     return;
   }
 
   const session = await resolveSession(req, deps);
   if (!session) {
-    res.status(401).json({error: "Unauthorized"});
+    res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
   const parsed = UpdatePreferencesRequestSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({error: "Bad Request"});
+    res.status(400).json({ error: "Bad Request" });
     return;
   }
 
@@ -293,21 +295,24 @@ export async function handleUpdatePreferences(
     calendarLevel,
     tasksLevel,
     ...(parsed.data.voiceEnabled !== undefined ?
-      {voiceEnabled: parsed.data.voiceEnabled} :
+      { voiceEnabled: parsed.data.voiceEnabled } :
       {}),
     ...(parsed.data.memoryEnabled !== undefined ?
-      {memoryEnabled: parsed.data.memoryEnabled} :
+      { memoryEnabled: parsed.data.memoryEnabled } :
+      {}),
+    ...(parsed.data.chatRetentionDays !== undefined ?
+      { chatRetentionDays: parsed.data.chatRetentionDays } :
       {}),
     familySharedEnabled: parsed.data.familySharedEnabled,
     ...(parsed.data.systemPromptCustom !== undefined ?
-      {systemPromptCustom: parsed.data.systemPromptCustom} :
+      { systemPromptCustom: parsed.data.systemPromptCustom } :
       {}),
   };
 
   await userRef
     .collection("config")
     .doc("preferences")
-    .set(sanitizedPrefs, {merge: true});
+    .set(sanitizedPrefs, { merge: true });
 
   logAction("prefs.updated", {
     userId: session.userId,
@@ -319,7 +324,7 @@ export async function handleUpdatePreferences(
     },
   });
 
-  res.status(200).json({status: "updated", preferences: sanitizedPrefs});
+  res.status(200).json({ status: "updated", preferences: sanitizedPrefs });
 }
 
 export type AssistantAppDeps = OAuthDeps &
@@ -339,7 +344,7 @@ export function createAssistantApp(
   getDeps: () => AssistantAppDeps
 ): express.Express {
   const app = express();
-  app.use(express.json({limit: "15mb"}));
+  app.use(express.json({ limit: "15mb" }));
 
   const wrap = (
     fn: (
@@ -354,14 +359,14 @@ export function createAssistantApp(
       } catch (err) {
         logger.error("Unhandled assistantApi error", sanitizeError(err));
         if (!res.headersSent) {
-          res.status(500).json({error: "Internal Server Error"});
+          res.status(500).json({ error: "Internal Server Error" });
         }
       }
     };
   };
 
   app.get("/assistant/api/auth/config", wrap(async (_req, res, deps) => {
-    res.status(200).json({googleClientId: deps.clientId});
+    res.status(200).json({ googleClientId: deps.clientId });
   }));
   app.post("/assistant/auth/verify", wrap(handleVerifyMagicLink));
   app.post("/assistant/auth/google", wrap(handleGoogleSignIn));
@@ -371,6 +376,7 @@ export function createAssistantApp(
   app.post("/assistant/api/preferences", wrap(handleUpdatePreferences));
   app.get("/assistant/api/chat", wrap(handleChatHistoryGet));
   app.post("/assistant/api/chat", wrap(handleChatPost));
+  app.delete("/assistant/api/chat", wrap(handleChatClear));
   app.post("/assistant/api/chat/cancel", wrap(handleChatCancel));
   app.post(
     "/assistant/api/actions/:actionId/approve",
@@ -456,10 +462,10 @@ export function createAssistantApp(
   app.get("/assistant/api/push/vapid-key", wrap(async (req, res, deps) => {
     const session = await resolveSession(req, deps);
     if (!session) {
-      res.status(401).json({error: "Unauthorized"});
+      res.status(401).json({ error: "Unauthorized" });
       return;
     }
-    res.status(200).json({publicKey: process.env.VAPID_PUBLIC_KEY || ""});
+    res.status(200).json({ publicKey: process.env.VAPID_PUBLIC_KEY || "" });
   }));
   app.post("/assistant/api/push/subscribe", wrap(handlePushSubscribe));
   app.get("/assistant/oauth/start", wrap(handleOAuthStart));
@@ -495,7 +501,7 @@ const assistantApp = createAssistantApp(() => {
       });
       const p = ticket.getPayload();
       return p ?
-        {email: p.email, emailVerified: p.email_verified, sub: p.sub} :
+        { email: p.email, emailVerified: p.email_verified, sub: p.sub } :
         null;
     },
     enqueueTurn: async (payload: TurnTaskPayload) => {
@@ -568,7 +574,7 @@ export const onFamilyMemberRemoved = onDocumentUpdated(
     for (const userId of removed) {
       await disconnectUserGoogleAccount(deps, userId, true);
       await purgeAllUserMemories(deps.db, userId);
-      logAction("family.member_removed", {userId});
+      logAction("family.member_removed", { userId });
     }
   }
 );
@@ -581,8 +587,8 @@ export const processAssistantTurnTask = onTaskDispatched(
     region: "europe-west1",
     memory: "512MiB",
     timeoutSeconds: 300,
-    retryConfig: {maxAttempts: 1, minBackoffSeconds: 5},
-    rateLimits: {maxConcurrentDispatches: 20},
+    retryConfig: { maxAttempts: 1, minBackoffSeconds: 5 },
+    rateLimits: { maxConcurrentDispatches: 20 },
     secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
   },
   async (req) => {
@@ -611,8 +617,8 @@ export const processResearchJobTask = onTaskDispatched(
     region: "europe-west1",
     memory: "512MiB",
     timeoutSeconds: 200,
-    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
-    rateLimits: {maxConcurrentDispatches: 10},
+    retryConfig: { maxAttempts: 2, minBackoffSeconds: 10 },
+    rateLimits: { maxConcurrentDispatches: 10 },
     secrets: [vapidPrivateKey],
   },
   async (req) => {
@@ -660,8 +666,8 @@ export const processRoutineRunTask = onTaskDispatched(
     region: "europe-west1",
     memory: "512MiB",
     timeoutSeconds: 180,
-    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
-    rateLimits: {maxConcurrentDispatches: 15},
+    retryConfig: { maxAttempts: 2, minBackoffSeconds: 10 },
+    rateLimits: { maxConcurrentDispatches: 15 },
     secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
   },
   async (req) => {

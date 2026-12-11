@@ -65,7 +65,7 @@ async function defaultTranscribeAudio(
     config: {
       systemInstruction: TRANSCRIBE_SYSTEM_PROMPT,
       ...(model.includes("flash") ?
-        {thinkingConfig: {thinkingLevel: ThinkingLevel.MINIMAL}} :
+        {thinkingConfig: {thinkingLevel: ThinkingLevel.LOW}} :
         {}),
     },
   });
@@ -196,12 +196,15 @@ export async function handleVoiceTranscribe(
     });
     res.status(200).json({transcript});
   } catch (err) {
+    const safeErr = sanitizeError(err);
     logAction("voice.rejected", {
       userId: session.userId,
       durationSec,
       byteSize,
       statusCode: 502,
-      reason: sanitizeError(err).name,
+      reason: safeErr.status ?
+        `${safeErr.name}(${safeErr.status}): ${safeErr.message}` :
+        `${safeErr.name}: ${safeErr.message}`,
     }, "warn");
     res.status(502).json({error: "Transcription failed"});
   }

@@ -215,23 +215,23 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
         createdAt: Timestamp.fromMillis(NOW_MS),
       });
       store.set("users/userA/config/preferences", {
-        tasksLevel: "act",
-        tasksEnabled: true,
+        calendarLevel: "act",
+        calendarEnabled: true,
         familySharedEnabled: false,
       });
       store.set("users/userA/secrets/google_oauth", {
         encryptedRefreshToken: Buffer.from("1//rt").toString("base64"),
-        scopes: ["https://www.googleapis.com/auth/tasks"],
+        scopes: ["https://www.googleapis.com/auth/calendar.events"],
         googleSub: "sub-a",
       });
 
       const fetchSpy = vi.fn(async () => ({
         ok: true,
         status: 200,
-        json: async () => ({id: "t-1"}),
+        json: async () => ({id: "e-1"}),
       }));
 
-      // Proposal creates pending_actions without calling Google Tasks API
+      // Proposal creates pending_actions without calling Google Calendar API
       const proposalJson = await executeWorkspaceTool(
         {
           db: db as never,
@@ -241,8 +241,8 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
           fetchFn: fetchSpy as never,
         },
         "userA",
-        "propose_create_task",
-        {title: "Buy milk"}
+        "propose_update_event",
+        {eventId: "event-1", title: "Dentist"}
       );
       const proposal = JSON.parse(proposalJson) as {
         status: string;
@@ -295,7 +295,7 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
       const editRes = createMockRes();
       await handleEditAction(
         createMockReq({
-          body: {title: "Buy oat milk"},
+          body: {eventId: "event-2", title: "Dentist checkup"},
           headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${sessA}`},
         }),
         editRes as unknown as Response,
@@ -329,6 +329,107 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
         newActionId
       );
       expect(replayRes.statusCode).toBe(409);
+
+      // Direct create_task and create_event execute without approval
+      store.set("users/userA/config/preferences", {
+        tasksLevel: "act",
+        tasksEnabled: true,
+        calendarLevel: "act",
+        calendarEnabled: true,
+        familySharedEnabled: false,
+      });
+      store.set("users/userA/secrets/google_oauth", {
+        encryptedRefreshToken: Buffer.from("1//rt").toString("base64"),
+        scopes: [
+          "https://www.googleapis.com/auth/tasks",
+          "https://www.googleapis.com/auth/calendar.events",
+        ],
+        googleSub: "sub-a",
+      });
+      const directFetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({id: "created-1"}),
+      }));
+      const taskRes = JSON.parse(
+        await executeWorkspaceTool(
+          {
+            db: db as never,
+            clientId: "cid",
+            clientSecret: "csec",
+            kmsClient: mockKms,
+            getAccessToken: async () => "ya29.ok",
+            fetchFn: directFetch as never,
+          },
+          "userA",
+          "create_task",
+          {title: "Direct task"}
+        )
+      ) as {status: string};
+      expect(taskRes.status).toBe("executed");
+      const completeRes = JSON.parse(
+        await executeWorkspaceTool(
+          {
+            db: db as never,
+            clientId: "cid",
+            clientSecret: "csec",
+            kmsClient: mockKms,
+            getAccessToken: async () => "ya29.ok",
+            fetchFn: directFetch as never,
+          },
+          "userA",
+          "complete_task",
+          {taskId: "task-1", title: "Direct task"}
+        )
+      ) as {status: string};
+      expect(completeRes.status).toBe("executed");
+      const eventRes = JSON.parse(
+        await executeWorkspaceTool(
+          {
+            db: db as never,
+            clientId: "cid",
+            clientSecret: "csec",
+            kmsClient: mockKms,
+            getAccessToken: async () => "ya29.ok",
+            fetchFn: directFetch as never,
+          },
+          "userA",
+          "create_event",
+          {
+            title: "Direct event",
+            startIso: "2026-12-10T10:00:00+02:00",
+            endIso: "2026-12-10T11:00:00+02:00",
+          }
+        )
+      ) as {status: string};
+      expect(eventRes.status).toBe("executed");
+      expect(directFetch).toHaveBeenCalledTimes(3);
+
+      // Indirect prompt injection guard: requireWriteApproval forces approval
+      const guardedFetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({id: "should-not-run"}),
+      }));
+      const guardedTask = JSON.parse(
+        await executeWorkspaceTool(
+          {
+            db: db as never,
+            clientId: "cid",
+            clientSecret: "csec",
+            kmsClient: mockKms,
+            getAccessToken: async () => "ya29.ok",
+            fetchFn: guardedFetch as never,
+            requireWriteApproval: true,
+          },
+          "userA",
+          "create_task",
+          {title: "Injected task from email"}
+        )
+      ) as {status: string; actionId?: string};
+      expect(guardedTask.status).toBe("awaiting_user_approval");
+      expect(guardedTask.actionId).toBeTruthy();
+      expect(guardedFetch).not.toHaveBeenCalled();
     });
 
   it("blocks downgraded calendarLevel and revokes unrequested write scopes",

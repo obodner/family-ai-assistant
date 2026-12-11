@@ -143,11 +143,10 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       required: ["query"],
     },
   },
-  propose_create_task: {
-    name: "propose_create_task",
+  create_task: {
+    name: "create_task",
     description:
-      "Propose creating a new task in the user's @default Google Tasks " +
-      "list. Requires user approval before execution.",
+      "Create a new task directly in the user's @default Google Tasks list.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -158,11 +157,10 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       required: ["title"],
     },
   },
-  propose_complete_task: {
-    name: "propose_complete_task",
+  complete_task: {
+    name: "complete_task",
     description:
-      "Propose marking an existing Google Task as completed. Requires " +
-      "user approval.",
+      "Mark an existing Google Task as completed directly.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -172,11 +170,11 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       required: ["taskId"],
     },
   },
-  propose_create_event: {
-    name: "propose_create_event",
+  create_event: {
+    name: "create_event",
     description:
-      "Propose creating a new event on the user's primary Google Calendar " +
-      "(no attendees). Requires user approval.",
+      "Create a new event directly on the user's primary Google Calendar " +
+      "(no attendees).",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -343,17 +341,17 @@ const TOOL_REQUIREMENTS: Record<
       "https://www.googleapis.com/auth/tasks",
     ],
   },
-  propose_create_task: {
+  create_task: {
     service: "tasks",
     minLevel: "act",
     allowedScopes: ["https://www.googleapis.com/auth/tasks"],
   },
-  propose_complete_task: {
+  complete_task: {
     service: "tasks",
     minLevel: "act",
     allowedScopes: ["https://www.googleapis.com/auth/tasks"],
   },
-  propose_create_event: {
+  create_event: {
     service: "calendar",
     minLevel: "act",
     allowedScopes: ["https://www.googleapis.com/auth/calendar.events"],
@@ -437,6 +435,7 @@ export interface WorkspaceToolDeps {
   getAccessToken?: (refreshToken: string) => Promise<string>;
   runWebSearch?: (query: string) => Promise<string>;
   blockRoutineCreation?: boolean;
+  requireWriteApproval?: boolean;
 }
 
 /**
@@ -499,7 +498,7 @@ export async function executeWorkspaceTool(
           config: {
             maxOutputTokens: 512,
             ...(primaryModel.includes("flash") ?
-              {thinkingConfig: {thinkingLevel: ThinkingLevel.MINIMAL}} :
+              {thinkingConfig: {thinkingLevel: ThinkingLevel.LOW}} :
               {}),
             tools: [{googleSearch: {}}],
           },
@@ -676,8 +675,17 @@ export async function executeWorkspaceTool(
     return JSON.stringify({error: "TOOL_NOT_AUTHORIZED"});
   }
 
-  // Proposal tools only create pending_actions; they NEVER execute directly
-  if (toolName.startsWith("propose_")) {
+  // Proposal tools only create pending_actions; they NEVER execute directly.
+  // Direct write tools also downgrade to pending_actions when untrusted
+  // external data (Gmail, web search, attachments) was read in the same turn.
+  const isDirectWriteTool =
+    toolName === "create_task" ||
+    toolName === "complete_task" ||
+    toolName === "create_event";
+  if (
+    toolName.startsWith("propose_") ||
+    (isDirectWriteTool && deps.requireWriteApproval)
+  ) {
     const actionTool = toolName.replace("propose_", "") as PendingActionTool;
     const validated = validateActionPayload(actionTool, rawArgs);
     if (!validated) {
@@ -692,10 +700,20 @@ export async function executeWorkspaceTool(
     if (!actionId) {
       return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
     }
+    if (isDirectWriteTool && deps.requireWriteApproval) {
+      logAction("tool.blocked", {
+        userId,
+        toolName,
+        reason: "untrusted_data_requires_approval",
+      }, "warn");
+    }
     return JSON.stringify({
       status: "awaiting_user_approval",
       actionId,
-      message: "Action proposed. User must approve via the action card.",
+      message: isDirectWriteTool ?
+        "External untrusted data was read in this turn. Action proposed " +
+          "for safety; user must approve via the action card." :
+        "Action proposed. User must approve via the action card.",
     });
   }
 
@@ -848,6 +866,94 @@ export async function executeWorkspaceTool(
     return wrapUntrustedData("calendar", events);
   }
 
+  if (toolName === "create_task") {
+    const validated = validateActionPayload("create_task", rawArgs);
+    if (!validated) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const r = await fetchImpl(
+      "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks",
+      {
+        method: "POST",
+        headers: {
+          ...authHeader,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: validated.title,
+          ...(validated.notes ? {notes: validated.notes} : {}),
+          ...(validated.dueIso ? {due: validated.dueIso} : {}),
+        }),
+      }
+    );
+    if (!r.ok) {
+      return JSON.stringify({error: `TASKS_HTTP_${r.status}`});
+    }
+    logAction("tool.executed", {userId, toolName});
+    return JSON.stringify({
+      status: "executed",
+      message: `המשימה "${String(validated.title)}" נוספה בהצלחה.`,
+    });
+  }
+
+  if (toolName === "complete_task") {
+    const validated = validateActionPayload("complete_task", rawArgs);
+    if (!validated) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const taskId = encodeURIComponent(String(validated.taskId));
+    const r = await fetchImpl(
+      `https://tasks.googleapis.com/tasks/v1/lists/@default/tasks/${taskId}`,
+      {
+        method: "PATCH",
+        headers: {
+          ...authHeader,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({status: "completed"}),
+      }
+    );
+    if (!r.ok) {
+      return JSON.stringify({error: `TASKS_HTTP_${r.status}`});
+    }
+    logAction("tool.executed", {userId, toolName});
+    return JSON.stringify({
+      status: "executed",
+      message: "המשימה סומנה כהושלמה.",
+    });
+  }
+
+  if (toolName === "create_event") {
+    const validated = validateActionPayload("create_event", rawArgs);
+    if (!validated) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const r = await fetchImpl(
+      "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+      {
+        method: "POST",
+        headers: {
+          ...authHeader,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          summary: validated.title,
+          start: {dateTime: validated.startIso, timeZone: "Asia/Jerusalem"},
+          end: {dateTime: validated.endIso, timeZone: "Asia/Jerusalem"},
+          ...(validated.location ? {location: validated.location} : {}),
+        }),
+      }
+    );
+    if (!r.ok) {
+      return JSON.stringify({error: `CALENDAR_HTTP_${r.status}`});
+    }
+    logAction("tool.executed", {userId, toolName});
+    return JSON.stringify({
+      status: "executed",
+      message: `האירוע "${String(validated.title)}" נוסף ליומן.`,
+    });
+  }
+
   // list_tasks
   const parsed = ListTasksArgsSchema.safeParse(rawArgs);
   if (!parsed.success) {
@@ -863,6 +969,7 @@ export async function executeWorkspaceTool(
   }
   const d = (await r.json()) as {
     items?: Array<{
+      id?: string;
       title?: string;
       notes?: string;
       status?: string;
@@ -870,6 +977,7 @@ export async function executeWorkspaceTool(
     }>;
   };
   const tasks = (d.items ?? []).slice(0, parsed.data.maxResults).map((t) => ({
+    id: t.id ?? "",
     title: (t.title ?? "").slice(0, 200),
     notes: (t.notes ?? "").slice(0, 500),
     status: t.status ?? "",

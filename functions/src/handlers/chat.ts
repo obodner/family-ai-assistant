@@ -393,6 +393,85 @@ export async function handleChatCancel(
 }
 
 /**
+ * Prunes chat messages older than retentionDays (0 = never auto-delete).
+ * @param {SessionMessage[]} messages Stored session messages.
+ * @param {number} retentionDays Retention window in days (0 = keep forever).
+ * @param {number} nowMs Current epoch ms.
+ * @return {SessionMessage[]} Retained messages.
+ */
+export function pruneMessagesByRetention(
+  messages: SessionMessage[],
+  retentionDays: number,
+  nowMs: number
+): SessionMessage[] {
+  if (retentionDays <= 0) return messages;
+  const cutoffMs = nowMs - retentionDays * 24 * 60 * 60 * 1000;
+  return messages.filter((m) => m.timestamp.toMillis() >= cutoffMs);
+}
+
+/**
+ * Computes session document expiry timestamp based on retentionDays.
+ * @param {number} retentionDays Retention window in days (0 = 10 years).
+ * @param {number} nowMs Current epoch ms.
+ * @return {Timestamp} Expiry timestamp.
+ */
+function computeSessionExpiresAt(
+  retentionDays: number,
+  nowMs: number
+): Timestamp {
+  const ttlMs = retentionDays > 0 ?
+    retentionDays * 24 * 60 * 60 * 1000 :
+    3650 * 24 * 60 * 60 * 1000;
+  return Timestamp.fromMillis(nowMs + ttlMs);
+}
+
+/**
+ * DELETE /assistant/api/chat
+ * Clears the authenticated user's active chat history (leaves documents
+ * and memories untouched).
+ *
+ * @param {Request} req HTTP request.
+ * @param {Response} res HTTP response.
+ * @param {MagicLinkDeps} deps Dependencies.
+ * @return {Promise<void>}
+ */
+export async function handleChatClear(
+  req: Request,
+  res: Response,
+  deps: MagicLinkDeps
+): Promise<void> {
+  if (req.method !== "DELETE") {
+    res.status(405).json({error: "Method Not Allowed"});
+    return;
+  }
+  if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
+    res.status(403).json({error: "Forbidden"});
+    return;
+  }
+  const session = await resolveSession(req, deps);
+  if (!session) {
+    res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  await deps.db
+    .collection("users")
+    .doc(session.userId)
+    .collection("sessions")
+    .doc("active")
+    .set(
+      {
+        messages: [],
+        lastActiveAt: Timestamp.fromMillis(nowMs),
+      },
+      {merge: true}
+    );
+  logAction("chat.cleared", {userId: session.userId});
+  res.status(200).json({status: "cleared"});
+}
+
+/**
  * GET /assistant/api/chat
  * Returns the authenticated user's non-expired chat history.
  *
@@ -418,27 +497,34 @@ export async function handleChatHistoryGet(
   }
 
   const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
-  const [sessionSnap, pendingActions, pendingResearchJobs] = await Promise.all([
-    deps.db
-      .collection("users")
-      .doc(session.userId)
-      .collection("sessions")
-      .doc("active")
-      .get(),
-    listOpenPendingActions(deps.db, session.userId, nowMs),
-    listOpenResearchJobs(deps.db, session.userId),
-  ]);
+  const userRef = deps.db.collection("users").doc(session.userId);
+  const sessionRef = userRef.collection("sessions").doc("active");
+  const [sessionSnap, prefSnap, pendingActions, pendingResearchJobs] =
+    await Promise.all([
+      sessionRef.get(),
+      userRef.collection("config").doc("preferences").get(),
+      listOpenPendingActions(deps.db, session.userId, nowMs),
+      listOpenResearchJobs(deps.db, session.userId),
+    ]);
 
   if (!sessionSnap.exists) {
     res.status(200).json({messages: [], pendingActions, pendingResearchJobs});
     return;
   }
 
+  const prefs =
+    (prefSnap.data() as Partial<UserPreferences> | undefined) ?? {};
+  const retentionDays = prefs.chatRetentionDays ?? 90;
+
   const data = sessionSnap.data() as {
     messages?: SessionMessage[];
     expiresAt?: Timestamp;
   };
-  if (data.expiresAt && data.expiresAt.toMillis() <= nowMs) {
+  if (
+    retentionDays > 0 &&
+    data.expiresAt &&
+    data.expiresAt.toMillis() <= nowMs
+  ) {
     res.status(200).json({messages: [], pendingActions, pendingResearchJobs});
     return;
   }
@@ -446,9 +532,19 @@ export async function handleChatHistoryGet(
   const sinceRaw = typeof req.query?.since === "string" ? req.query.since : "";
   const sinceMs = /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : 0;
   const rawMessages = data.messages ?? [];
+  const retained = pruneMessagesByRetention(rawMessages, retentionDays, nowMs);
+  if (retained.length !== rawMessages.length) {
+    await sessionRef.set(
+      {
+        messages: retained,
+        expiresAt: computeSessionExpiresAt(retentionDays, nowMs),
+      },
+      {merge: true}
+    );
+  }
   const filtered = sinceMs > 0 ?
-    rawMessages.filter((m) => m.timestamp.toMillis() > sinceMs) :
-    rawMessages;
+    retained.filter((m) => m.timestamp.toMillis() > sinceMs) :
+    retained;
 
   const messages = filtered.map((m) => ({
     role: m.role,
@@ -1010,11 +1106,17 @@ export async function processAssistantTurn(
     let finalRawText = "";
     let taskProposals = 0;
     let readExternalData = attachmentParts.length > 0;
+    let readUntrustedThirdParty = attachmentParts.length > 0;
     const externalReadTools = new Set([
       "search_gmail",
       "read_gmail_thread",
       "list_calendar_events",
       "list_tasks",
+      "web_search",
+    ]);
+    const untrustedThirdPartyTools = new Set([
+      "search_gmail",
+      "read_gmail_thread",
       "web_search",
     ]);
 
@@ -1067,12 +1169,17 @@ export async function processAssistantTurn(
         );
 
         const blockRoutines = readExternalData;
+        const requireWriteApproval = readUntrustedThirdParty;
         const toolResults = await Promise.all(
           calls.map(async (call) => {
             taskProposals++;
             const toolName = call.name || "";
             const toolOutput = await executeWorkspaceTool(
-              {...deps, blockRoutineCreation: blockRoutines},
+              {
+                ...deps,
+                blockRoutineCreation: blockRoutines,
+                requireWriteApproval,
+              },
               userId,
               toolName,
               call.args
@@ -1084,6 +1191,9 @@ export async function processAssistantTurn(
         for (const {toolName, toolOutput} of toolResults) {
           if (externalReadTools.has(toolName)) {
             readExternalData = true;
+          }
+          if (untrustedThirdPartyTools.has(toolName)) {
+            readUntrustedThirdParty = true;
           }
           responseParts.push({
             functionResponse: {
@@ -1127,9 +1237,12 @@ export async function processAssistantTurn(
         modelMsg,
       ];
 
-    const updatedMessages = [...existingHistory, ...toAppend].slice(
-      -MAX_STORED_MESSAGES
-    );
+    const retentionDays = prefs.chatRetentionDays ?? 90;
+    const updatedMessages = pruneMessagesByRetention(
+      [...existingHistory, ...toAppend],
+      retentionDays,
+      nowMs
+    ).slice(-MAX_STORED_MESSAGES);
     await userRef
       .collection("sessions")
       .doc("active")
@@ -1137,7 +1250,7 @@ export async function processAssistantTurn(
         {
           messages: updatedMessages,
           lastActiveAt: Timestamp.fromMillis(nowMs),
-          expiresAt: Timestamp.fromMillis(nowMs + SESSION_HISTORY_TTL_MS),
+          expiresAt: computeSessionExpiresAt(retentionDays, nowMs),
         },
         {merge: true}
       );

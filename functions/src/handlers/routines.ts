@@ -35,7 +35,14 @@ import {LlmTurnInput, LlmTurnResult} from "./chat.js";
 const MAX_ROUTINES_PER_USER = 5;
 const MAX_LATE_MS = 2 * 60 * 60 * 1000;
 const MAX_ROUTINE_TOOL_ITERS = 4;
-const MAX_TASK_PROPOSALS_PER_RUN = 3;
+const MAX_TASK_PROPOSALS_PER_RUN = 5;
+export const DEFAULT_DAILY_TASKS_ROUTINE_ID = "daily-tasks-wrapup";
+const DEFAULT_DAILY_TASKS_ROUTINE_PROMPT =
+  "בדוק את המשימות הפתוחות שלי להיום (showCompleted: false). " +
+  "הצג את כל המשימות הפתוחות של היום ברשימת תבליטים (bullet points, " +
+  "לדוגמה '• שם המשימה'), ושאל אותי האם ארצה לסמן אותן כהושלמו " +
+  "(את כולן או חלק מהן). אל תסמן עדיין משימות כהושלמו לפני שאענה. " +
+  "אם אין משימות פתוחות להיום, השב בדיוק: NO_TASKS_TODAY";
 
 export interface RoutineTaskPayload {
   userId: string;
@@ -252,6 +259,65 @@ export async function createUserRoutine(
 }
 
 /**
+ * Seeds the default daily tasks wrap-up routine once per user.
+ * Once seeded (tracked on runtime/state), user pause/delete choices are
+ * preserved and the routine is never re-created automatically.
+ *
+ * @param {Firestore} db Firestore instance.
+ * @param {string} userId Owner userId.
+ * @param {number} nowMs Current epoch ms.
+ * @return {Promise<void>}
+ */
+export async function ensureDefaultDailyTasksRoutine(
+  db: Firestore,
+  userId: string,
+  nowMs: number = Date.now()
+): Promise<void> {
+  const userRef = db.collection("users").doc(userId);
+  const runtimeRef = userRef.collection("runtime").doc("state");
+  const runtimeSnap = await runtimeRef.get();
+  const runtimeData = runtimeSnap.exists ?
+    (runtimeSnap.data() as {defaultDailyTasksRoutineSeeded?: boolean}) :
+    {};
+  if (runtimeData.defaultDailyTasksRoutineSeeded) {
+    return;
+  }
+
+  const routinesCol = userRef.collection("routines");
+  const existing = await routinesCol.get();
+  const alreadyHas = existing.docs.some(
+    (d) => d.id === DEFAULT_DAILY_TASKS_ROUTINE_ID
+  );
+  if (!alreadyHas && existing.size < MAX_ROUTINES_PER_USER) {
+    const days = [0, 1, 2, 3, 4, 5, 6];
+    const time = "20:00";
+    const tz = "Asia/Jerusalem";
+    const nextRunAtMs = computeNextRunAt(days, time, tz, nowMs);
+    const docData: RoutineDoc = {
+      userId,
+      title: "סיכום משימות יומי",
+      prompt: DEFAULT_DAILY_TASKS_ROUTINE_PROMPT,
+      allowedSources: ["tasks"],
+      allowTaskProposals: true,
+      days,
+      time,
+      tz,
+      enabled: true,
+      nextRunAt: Timestamp.fromMillis(nextRunAtMs),
+      failureCount: 0,
+      createdAt: Timestamp.fromMillis(nowMs),
+    };
+    await routinesCol.doc(DEFAULT_DAILY_TASKS_ROUTINE_ID).set(docData);
+    logAction("routine.created", {
+      userId,
+      routineId: DEFAULT_DAILY_TASKS_ROUTINE_ID,
+    });
+  }
+
+  await runtimeRef.set({defaultDailyTasksRoutineSeeded: true}, {merge: true});
+}
+
+/**
  * GET /assistant/api/routines
  * Lists all routines for the authenticated user.
  *
@@ -274,6 +340,9 @@ export async function handleListRoutines(
     res.status(401).json({error: "Unauthorized"});
     return;
   }
+
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  await ensureDefaultDailyTasksRoutine(deps.db, session.userId, nowMs);
 
   const snap = await deps.db
     .collection("users")
@@ -671,7 +740,8 @@ export async function processRoutineRun(
   if (srcSet.has("calendar")) allowedToolNames.add("list_calendar_events");
   if (srcSet.has("tasks")) allowedToolNames.add("list_tasks");
   if (routine.allowTaskProposals && prefs.tasksLevel === "act") {
-    allowedToolNames.add("propose_create_task");
+    allowedToolNames.add("create_task");
+    allowedToolNames.add("complete_task");
   }
 
   const restrictedTools = allBound.filter((t) =>
@@ -788,7 +858,10 @@ export async function processRoutineRun(
           });
           continue;
         }
-        if (name === "propose_create_task") {
+        if (
+          name === "create_task" ||
+          name === "complete_task"
+        ) {
           if (taskProposals >= MAX_TASK_PROPOSALS_PER_RUN) {
             parts.push({
               functionResponse: {
@@ -800,15 +873,42 @@ export async function processRoutineRun(
           }
           taskProposals++;
         }
-        const out = await executeWorkspaceTool(deps, userId, name, call.args);
+        const out = await executeWorkspaceTool(
+          {...deps, requireWriteApproval: true},
+          userId,
+          name,
+          call.args
+        );
         parts.push({functionResponse: {name, response: {result: out}}});
       }
       contents.push({role: "user", parts});
     }
 
-    const safeText =
+    const trimmedRaw = finalRawText.trim();
+    const isNoTasksToday = trimmedRaw === "NO_TASKS_TODAY";
+    if (isNoTasksToday && !payload.manual) {
+      await routineRef.update({
+        lastRunAt: Timestamp.fromMillis(nowMs),
+        lastStatus: "executed",
+        failureCount: 0,
+      });
+      await runRef.update({
+        status: "executed",
+        finishedAt: Timestamp.fromMillis(nowMs),
+      });
+      logAction("routine.executed", {
+        userId,
+        routineId,
+        runKey,
+        reason: "no_tasks_today",
+      });
+      return "executed";
+    }
+
+    const safeText = isNoTasksToday ?
+      "אין משימות פתוחות להיום." :
       stripAllUrls(finalRawText) ||
-      `הרוטינה "${routine.title}" הסתיימה ללא תוצאה.`;
+        `הרוטינה "${routine.title}" הסתיימה ללא תוצאה.`;
     await appendRoutineMessage(
       deps.db,
       userId,

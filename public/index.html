@@ -274,9 +274,27 @@
             <input id="toggle-family" type="checkbox" />
           </label>
 
-          <button id="save-prefs-btn" class="btn primary" type="submit">
-            שמור הגדרות
-          </button>
+          <div class="level-row">
+            <span>
+              <strong>שמירת היסטוריית צ׳אט</strong>
+              <small class="muted">מחיקה אוטומטית של הודעות צ׳אט ישנות בלבד (לא חל על מסמכים וזיכרון אישי)</small>
+            </span>
+            <select id="chat-retention-select" class="level-select">
+              <option value="7">7 ימים</option>
+              <option value="30">30 ימים</option>
+              <option value="90" selected>90 ימים (ברירת מחדל)</option>
+              <option value="0">ללא מחיקה אוטומטית</option>
+            </select>
+          </div>
+
+          <div class="actions">
+            <button id="save-prefs-btn" class="btn primary" type="submit">
+              שמור הגדרות
+            </button>
+            <button id="chat-clear-btn" class="btn danger" type="button">
+              נקה היסטוריית צ׳אט
+            </button>
+          </div>
           <div id="prefs-feedback" class="prefs-feedback" role="status"></div>
         </form>
 

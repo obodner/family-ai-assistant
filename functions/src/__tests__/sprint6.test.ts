@@ -12,7 +12,9 @@ vi.mock("firebase-functions/logger", () => ({
 import {sha256Hex} from "../handlers/magicLink.js";
 import {
   computeNextRunAt,
+  DEFAULT_DAILY_TASKS_ROUTINE_ID,
   handleDeleteRoutine,
+  handleListRoutines,
   handleUpdateRoutine,
   processRoutineRun,
   runRoutineSchedulerTick,
@@ -395,5 +397,162 @@ describe("Phase 6: Agile Scheduled Routines", () => {
     );
     expect(delRes.statusCode).toBe(200);
     expect(store.has(rKey)).toBe(false);
+  });
+
+  it("seeds daily tasks routine and returns taskId", async () => {
+    const {db, store} = createInMemoryDb();
+    const sessA = "b".repeat(40);
+    store.set("users/userA", {
+      displayName: "Oren",
+      phoneE164: "+972500000001",
+      role: "admin",
+      familyId: "fam1",
+    });
+    store.set("users/userA/config/preferences", {
+      tasksEnabled: true,
+      tasksLevel: "act",
+    });
+    store.set("users/userA/secrets/google_oauth", {
+      encryptedRefreshToken: "enc-rt",
+      scopes: ["https://www.googleapis.com/auth/tasks"],
+      needsReconnect: false,
+    });
+    store.set(`web_sessions/${sha256Hex(sessA)}`, {
+      userId: "userA",
+      expiresAt: Timestamp.fromMillis(NOW_MS + 3600 * 1000),
+      lastAuthAt: Timestamp.fromMillis(NOW_MS),
+      createdAt: Timestamp.fromMillis(NOW_MS),
+    });
+
+    // 1. list_tasks includes Google Task id
+    const listOut = await executeWorkspaceTool(
+      {
+        db: db as never,
+        clientId: "cid",
+        clientSecret: "csec",
+        kmsClient: {
+          encrypt: async () => [{ciphertext: Buffer.from("enc")}, null, null],
+          decrypt: async () => [{plaintext: Buffer.from("rt")}, null, null],
+        },
+        getAccessToken: async () => "at",
+        fetchFn: (async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            items: [
+              {
+                id: "MTIzNDU2Nzg5MA==",
+                title: "לשלם חשבון חשמל",
+                status: "needsAction",
+                due: "2026-12-10T00:00:00.000Z",
+              },
+            ],
+          }),
+        })) as unknown as typeof fetch,
+      },
+      "userA",
+      "list_tasks",
+      {showCompleted: false}
+    );
+    expect(listOut).toContain("MTIzNDU2Nzg5MA==");
+    expect(listOut).toContain("לשלם חשבון חשמל");
+
+    // 2. First GET /routines seeds default daily-tasks-wrapup routine
+    const listRes1 = createMockRes();
+    await handleListRoutines(
+      createMockReq({
+        method: "GET",
+        headers: {Cookie: `__session=${sessA}`},
+      }),
+      listRes1 as unknown as Response,
+      {db: db as never, allowedOrigins: [PORTAL_ORIGIN], nowMs: () => NOW_MS}
+    );
+    expect(listRes1.statusCode).toBe(200);
+    const body1 = listRes1.body as {routines: Array<{routineId: string}>};
+    expect(body1.routines).toHaveLength(1);
+    expect(body1.routines[0].routineId).toBe(DEFAULT_DAILY_TASKS_ROUTINE_ID);
+
+    // 3. Routine binds propose_complete_task and stays silent on NO_TASKS_TODAY
+    const boundToolNames: string[] = [];
+    const pushes: string[] = [];
+    const silentStatus = await processRoutineRun(
+      {
+        db: db as never,
+        projectId: "familyai-assistant",
+        clientId: "cid",
+        clientSecret: "csec",
+        nowMs: () => NOW_MS,
+        generateTurn: async (inp) => {
+          boundToolNames.push(...inp.tools.map((t) => t.name || ""));
+          return {text: "NO_TASKS_TODAY"};
+        },
+        sendWebPush: async (_s, p) => {
+          pushes.push(p);
+        },
+      },
+      {
+        userId: "userA",
+        routineId: DEFAULT_DAILY_TASKS_ROUTINE_ID,
+        scheduledForMs: NOW_MS,
+        runKey: "daily_silent_1",
+        manual: false,
+      }
+    );
+    expect(silentStatus).toBe("executed");
+    expect(boundToolNames).toContain("list_tasks");
+    expect(boundToolNames).toContain("complete_task");
+    expect(pushes).toHaveLength(0);
+    expect(store.get("users/userA/sessions/active")).toBeUndefined();
+
+    // 4. Manual run with NO_TASKS_TODAY posts friendly Hebrew feedback
+    const manualStatus = await processRoutineRun(
+      {
+        db: db as never,
+        projectId: "familyai-assistant",
+        clientId: "cid",
+        clientSecret: "csec",
+        nowMs: () => NOW_MS,
+        generateTurn: async () => ({text: "NO_TASKS_TODAY"}),
+      },
+      {
+        userId: "userA",
+        routineId: DEFAULT_DAILY_TASKS_ROUTINE_ID,
+        scheduledForMs: NOW_MS,
+        runKey: "daily_manual_1",
+        manual: true,
+      }
+    );
+    expect(manualStatus).toBe("executed");
+    const sessAfterManual = store.get("users/userA/sessions/active") as {
+      messages: Array<{content: string}>;
+    };
+    expect(sessAfterManual.messages[0].content).toContain(
+      "אין משימות פתוחות להיום."
+    );
+
+    // 5. Deleting default routine keeps it deleted on subsequent GET /routines
+    const delRes = createMockRes();
+    await handleDeleteRoutine(
+      createMockReq({
+        method: "DELETE",
+        headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${sessA}`},
+      }),
+      delRes as unknown as Response,
+      {db: db as never, allowedOrigins: [PORTAL_ORIGIN]},
+      DEFAULT_DAILY_TASKS_ROUTINE_ID
+    );
+    expect(delRes.statusCode).toBe(200);
+
+    const listRes2 = createMockRes();
+    await handleListRoutines(
+      createMockReq({
+        method: "GET",
+        headers: {Cookie: `__session=${sessA}`},
+      }),
+      listRes2 as unknown as Response,
+      {db: db as never, allowedOrigins: [PORTAL_ORIGIN], nowMs: () => NOW_MS}
+    );
+    const body2 = listRes2.body as {routines: Array<{routineId: string}>};
+    expect(body2.routines).toHaveLength(0);
   });
 });
