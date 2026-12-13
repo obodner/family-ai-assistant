@@ -80,6 +80,12 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow write: if false;
       }
+
+      // Black Box turn traces (owner read, Admin SDK write)
+      match /traces/{turnId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
     }
 
     // Family metadata & member UID list (writes restricted to Admin SDK)

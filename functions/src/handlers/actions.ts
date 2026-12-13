@@ -10,6 +10,7 @@ import {
   CreateEventPayloadSchema,
   CreateTaskPayloadSchema,
   EphemeralAttachmentDoc,
+  FieldProvenanceEntry,
   GoogleOAuthSecret,
   PendingActionDoc,
   PendingActionTool,
@@ -123,6 +124,7 @@ export function validateActionPayload(
  * @param {PendingActionTool} toolName Action tool name.
  * @param {Record<string, unknown>} payload Validated payload.
  * @param {number} nowMs Current epoch ms.
+ * @param {object} [traceMeta] Optional Black Box provenance metadata.
  * @return {Promise<string | null>} Created actionId or null if limit reached.
  */
 export async function createPendingAction(
@@ -130,7 +132,13 @@ export async function createPendingAction(
   userId: string,
   toolName: PendingActionTool,
   payload: Record<string, unknown>,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  traceMeta?: {
+    traceId?: string;
+    readExternalData?: boolean;
+    fieldProvenance?: Record<string, FieldProvenanceEntry>;
+    primarySourceId?: string;
+  }
 ): Promise<string | null> {
   const openSnap = await db
     .collection("pending_actions")
@@ -151,6 +159,16 @@ export async function createPendingAction(
     payloadHash: sha256Hex(canonicalJson(payload)),
     status: "pending",
     executionKey: crypto.randomUUID(),
+    ...(traceMeta?.traceId ? {traceId: traceMeta.traceId} : {}),
+    ...(traceMeta?.readExternalData !== undefined ?
+      {readExternalData: traceMeta.readExternalData} :
+      {}),
+    ...(traceMeta?.fieldProvenance ?
+      {fieldProvenance: traceMeta.fieldProvenance} :
+      {}),
+    ...(traceMeta?.primarySourceId ?
+      {primarySourceId: traceMeta.primarySourceId} :
+      {}),
     createdAt: Timestamp.fromMillis(nowMs),
     expiresAt: Timestamp.fromMillis(nowMs + PENDING_ACTION_TTL_MS),
   };
@@ -177,6 +195,10 @@ export async function listOpenPendingActions(
     toolName: PendingActionTool;
     payload: Record<string, unknown>;
     expiresAtMs: number;
+    traceId?: string;
+    readExternalData?: boolean;
+    fieldProvenance?: Record<string, FieldProvenanceEntry>;
+    primarySourceId?: string;
   }>
 > {
   const snap = await db
@@ -193,6 +215,16 @@ export async function listOpenPendingActions(
       toolName: data.toolName,
       payload: data.payload,
       expiresAtMs: data.expiresAt.toMillis(),
+      ...(data.traceId ? {traceId: data.traceId} : {}),
+      ...(data.readExternalData !== undefined ?
+        {readExternalData: data.readExternalData} :
+        {}),
+      ...(data.fieldProvenance ?
+        {fieldProvenance: data.fieldProvenance} :
+        {}),
+      ...(data.primarySourceId ?
+        {primarySourceId: data.primarySourceId} :
+        {}),
     };
   });
 }

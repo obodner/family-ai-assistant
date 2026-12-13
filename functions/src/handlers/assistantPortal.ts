@@ -77,6 +77,11 @@ import {
 } from "./routines.js";
 import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
 import {
+  handleGetTrace,
+  handleGetTraceSourcePreview,
+  TraceApiDeps,
+} from "./traces.js";
+import {
   DRIVE_FILE_SCOPE,
   DriveApiDeps,
   handleAttachDriveFiles,
@@ -222,6 +227,7 @@ export async function handleGetPreferences(
       expensesReceiptsFolderName: prefs.expensesReceiptsFolderName ?? null,
       voiceEnabled: prefs.voiceEnabled ?? true,
       memoryEnabled: prefs.memoryEnabled ?? true,
+      blackBoxEnabled: prefs.blackBoxEnabled ?? true,
       chatRetentionDays: prefs.chatRetentionDays ?? 90,
       familySharedEnabled: prefs.familySharedEnabled ?? false,
       systemPromptCustom: prefs.systemPromptCustom ?? "",
@@ -360,6 +366,9 @@ export async function handleUpdatePreferences(
     ...(parsed.data.memoryEnabled !== undefined ?
       {memoryEnabled: parsed.data.memoryEnabled} :
       {}),
+    ...(parsed.data.blackBoxEnabled !== undefined ?
+      {blackBoxEnabled: parsed.data.blackBoxEnabled} :
+      {}),
     ...(parsed.data.chatRetentionDays !== undefined ?
       {chatRetentionDays: parsed.data.chatRetentionDays} :
       {}),
@@ -393,6 +402,7 @@ export type AssistantAppDeps = OAuthDeps &
   GoogleSignInDeps &
   ActionDeps &
   DriveApiDeps &
+  TraceApiDeps &
   VoiceDeps &
   ResearchApiDeps &
   RoutineApiDeps;
@@ -491,6 +501,24 @@ export function createAssistantApp(
     )(req, res)
   );
   app.get("/assistant/api/drive/files", wrap(handleListDriveFiles));
+  app.get(
+    "/assistant/api/traces/:turnId",
+    (req, res) => wrap((r, s, d) =>
+      handleGetTrace(r, s, d, req.params.turnId)
+    )(req, res)
+  );
+  app.get(
+    "/assistant/api/traces/:turnId/source/:sourceId",
+    (req, res) => wrap((r, s, d) =>
+      handleGetTraceSourcePreview(
+        r,
+        s,
+        d,
+        req.params.turnId,
+        req.params.sourceId
+      )
+    )(req, res)
+  );
   app.post(
     "/assistant/api/drive/picker-token",
     wrap(handleGetDrivePickerToken)

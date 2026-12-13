@@ -106,6 +106,7 @@
   const expensesPickSheetBtn = document.getElementById("expenses-pick-sheet-btn");
   const toggleVoice = document.getElementById("toggle-voice");
   const toggleMemory = document.getElementById("toggle-memory");
+  const toggleBlackBox = document.getElementById("toggle-blackbox");
   const toggleFamily = document.getElementById("toggle-family");
   const chatRetentionSelect = document.getElementById("chat-retention-select");
   const chatClearBtn = document.getElementById("chat-clear-btn");
@@ -197,7 +198,82 @@
     document.body.removeChild(ta);
   }
 
-  function appendBubble(role, content, timestampMs, kind, trackMsg = true) {
+  function renderTraceDrawerContent(drawer, trace) {
+    drawer.textContent = "";
+    const factsHdr = document.createElement("div");
+    factsHdr.className = "blackbox-section-label";
+    factsHdr.textContent = "עובדות · נרשמו על ידי המערכת";
+    drawer.appendChild(factsHdr);
+
+    if (Array.isArray(trace.steps) && trace.steps.length > 0) {
+      for (const st of trace.steps) {
+        const row = document.createElement("div");
+        row.className = st.kind === "radar" ? "blackbox-radar-alert" : "blackbox-step";
+        row.textContent = st.labelHe;
+        drawer.appendChild(row);
+      }
+    } else {
+      const noneRow = document.createElement("div");
+      noneRow.className = "blackbox-step";
+      noneRow.textContent = "לא הופעלו כלים חיצוניים בתור זה.";
+      drawer.appendChild(noneRow);
+    }
+
+    if (trace.securityFlags?.readExternalData) {
+      if (trace.securityFlags.suspiciousContentDetected) {
+        const alertEl = document.createElement("div");
+        alertEl.className = "blackbox-radar-alert";
+        alertEl.textContent =
+          `🛡️ זוהתה הוראה חשודה בתוכן חיצוני (${trace.securityFlags.suspiciousSnippet || ""}). המערכת התעלמה ממנה.`;
+        drawer.appendChild(alertEl);
+      } else {
+        const okEl = document.createElement("div");
+        okEl.className = "blackbox-radar-ok";
+        okEl.textContent = "🛡️ מכ״ם הזרקה: לא זוהה תוכן חשוד.";
+        drawer.appendChild(okEl);
+      }
+    }
+
+    if (Array.isArray(trace.outboundEvents) && trace.outboundEvents.length > 0) {
+      const outHdr = document.createElement("div");
+      outHdr.className = "blackbox-section-label";
+      outHdr.textContent = "יומן יציאות (מה יצא מהמערכת)";
+      drawer.appendChild(outHdr);
+      for (const ob of trace.outboundEvents) {
+        const row = document.createElement("div");
+        row.className = "blackbox-step";
+        row.textContent = `📤 ${ob.labelHe}: ${ob.payloadPreview}`;
+        drawer.appendChild(row);
+      }
+    }
+
+    if (Array.isArray(trace.negativeServices) && trace.negativeServices.length > 0) {
+      const negEl = document.createElement("div");
+      negEl.className = "blackbox-step";
+      negEl.textContent = `👁️‍🗨️ לא ניגשתי ל: ${trace.negativeServices.join(", ")}`;
+      drawer.appendChild(negEl);
+    }
+
+    if (trace.modelExplanation) {
+      const expHdr = document.createElement("div");
+      expHdr.className = "blackbox-section-label";
+      expHdr.textContent = "הסבר · נכתב על ידי המודל, לא הוכחה";
+      drawer.appendChild(expHdr);
+      const expBox = document.createElement("div");
+      expBox.className = "blackbox-explanation";
+      expBox.textContent = trace.modelExplanation;
+      drawer.appendChild(expBox);
+    }
+  }
+
+  function appendBubble(
+    role,
+    content,
+    timestampMs,
+    kind,
+    trackMsg = true,
+    meta = {}
+  ) {
     const ts = timestampMs || Date.now();
     if (trackMsg) {
       allChatMessages.push({role, content: content || "", timestampMs: ts, kind});
@@ -240,6 +316,56 @@
     timeEl.className = "msg-time";
     timeEl.textContent = formatTimeLabel(ts);
     bubble.appendChild(timeEl);
+
+    if (role === "model" && blackBoxEnabled && meta && meta.traceId) {
+      const bar = document.createElement("div");
+      bar.className = "source-pills-bar";
+      const lbl = document.createElement("span");
+      lbl.textContent = meta.sourceSummary ?
+        `נעזרתי ב: ${meta.sourceSummary}` :
+        "ללא מקורות חיצוניים";
+      bar.appendChild(lbl);
+
+      const pillBtn = document.createElement("button");
+      pillBtn.type = "button";
+      pillBtn.className = "source-pill-btn";
+      pillBtn.textContent = "איך הגעתי לזה";
+      bar.appendChild(pillBtn);
+      bubble.appendChild(bar);
+
+      const drawer = document.createElement("div");
+      drawer.className = "blackbox-drawer hidden";
+      bubble.appendChild(drawer);
+
+      let loadedTrace = null;
+      pillBtn.addEventListener("click", async () => {
+        if (!drawer.classList.contains("hidden")) {
+          drawer.classList.add("hidden");
+          return;
+        }
+        if (!loadedTrace) {
+          pillBtn.disabled = true;
+          try {
+            const trRes = await fetch(
+              `/assistant/api/traces/${encodeURIComponent(meta.traceId)}`,
+              {credentials: "same-origin"}
+            );
+            if (!trRes.ok) {
+              showBanner("לא ניתן לטעון את פירוט הקופסה השחורה.", true);
+              return;
+            }
+            loadedTrace = await trRes.json();
+            renderTraceDrawerContent(drawer, loadedTrace);
+          } catch {
+            showBanner("שגיאה בטעינת פירוט הקופסה השחורה.", true);
+            return;
+          } finally {
+            pillBtn.disabled = false;
+          }
+        }
+        drawer.classList.remove("hidden");
+      });
+    }
 
     let pressTimer = null;
     let startX = 0;
@@ -327,7 +453,10 @@
     }
     showingWelcomeOnly = false;
     for (const msg of messages) {
-      appendBubble(msg.role, msg.content, msg.timestampMs, msg.kind, true);
+      appendBubble(msg.role, msg.content, msg.timestampMs, msg.kind, true, {
+        traceId: msg.traceId,
+        sourceSummary: msg.sourceSummary,
+      });
     }
   }
 
@@ -617,6 +746,7 @@
   let activeDoc = null;
   let currentDisplayName = "";
   let showingWelcomeOnly = false;
+  let blackBoxEnabled = true;
   let mediaRecorder = null;
   let audioChunks = [];
   let voiceInterval = null;
@@ -738,10 +868,93 @@
       title.textContent = labels[act.toolName] || "אישור פעולה";
       card.appendChild(title);
 
+      if (act.readExternalData) {
+        const radarBadge = document.createElement("div");
+        radarBadge.className = "radar-badge";
+        radarBadge.textContent = "⚠️ נוצר אחרי קריאת תוכן חיצוני";
+        card.appendChild(radarBadge);
+      }
+
       const details = document.createElement("div");
       details.className = "action-card-details";
       details.textContent = formatActionDetails(act);
       card.appendChild(details);
+
+      if (act.fieldProvenance && Object.keys(act.fieldProvenance).length > 0) {
+        const provList = document.createElement("div");
+        provList.className = "provenance-list";
+        const fieldNames = {
+          title: "כותרת",
+          time: "מועד",
+          calendar: "יומן",
+          due: "תאריך יעד",
+          vendor: "ספק",
+          amount: "סכום",
+          date: "תאריך",
+          sheet: "גיליון",
+        };
+        for (const [k, v] of Object.entries(act.fieldProvenance)) {
+          const row = document.createElement("div");
+          const isExt = String(v.origin || "").startsWith("external_");
+          row.className = `provenance-row${isExt ? " external" : ""}`;
+          const fSpan = document.createElement("span");
+          fSpan.textContent = fieldNames[k] || k;
+          const oSpan = document.createElement("span");
+          oSpan.className = "provenance-tag";
+          oSpan.textContent = v.labelHe || "";
+          row.appendChild(fSpan);
+          row.appendChild(oSpan);
+          provList.appendChild(row);
+        }
+        card.appendChild(provList);
+      }
+
+      if (act.traceId && act.primarySourceId) {
+        const previewBox = document.createElement("div");
+        previewBox.className = "source-preview-box hidden";
+        const previewBtn = document.createElement("button");
+        previewBtn.type = "button";
+        previewBtn.className = "btn btn-sm ghost";
+        previewBtn.textContent = "הצג מקור ↗";
+        previewBtn.addEventListener("click", async () => {
+          if (!previewBox.classList.contains("hidden")) {
+            previewBox.classList.add("hidden");
+            return;
+          }
+          previewBtn.disabled = true;
+          try {
+            const pRes = await fetch(
+              `/assistant/api/traces/${encodeURIComponent(act.traceId)}` +
+                `/source/${encodeURIComponent(act.primarySourceId)}`,
+              {credentials: "same-origin"}
+            );
+            if (!pRes.ok) {
+              showBanner("לא ניתן לשלוף את פרטי המקור.", true);
+              return;
+            }
+            const pData = await pRes.json();
+            if (pData.kind === "gmail_thread") {
+              previewBox.textContent =
+                `מאת: ${pData.from || "-"}\n` +
+                `נושא: ${pData.subject || "-"}\n` +
+                `תאריך: ${pData.date || "-"}\n` +
+                `תקציר: ${pData.snippet || ""}`;
+            } else if (pData.kind === "drive_file") {
+              previewBox.textContent =
+                `קובץ: ${pData.name || "-"}\nקישור: ${pData.webViewLink || ""}`;
+            } else {
+              previewBox.textContent = pData.labelHe || "מקור";
+            }
+            previewBox.classList.remove("hidden");
+          } catch {
+            showBanner("שגיאה בשליפת המקור.", true);
+          } finally {
+            previewBtn.disabled = false;
+          }
+        });
+        card.appendChild(previewBtn);
+        card.appendChild(previewBox);
+      }
 
       const btns = document.createElement("div");
       btns.className = "action-card-btns";
@@ -1076,6 +1289,10 @@
     }
     if (toggleMemory) {
       toggleMemory.checked = data.preferences.memoryEnabled !== false;
+    }
+    blackBoxEnabled = data.preferences.blackBoxEnabled !== false;
+    if (toggleBlackBox) {
+      toggleBlackBox.checked = blackBoxEnabled;
     }
     if (chatRetentionSelect) {
       const days = data.preferences.chatRetentionDays;
@@ -2540,6 +2757,7 @@
             null,
         voiceEnabled: toggleVoice ? toggleVoice.checked : true,
         memoryEnabled: toggleMemory ? toggleMemory.checked : true,
+        blackBoxEnabled: toggleBlackBox ? toggleBlackBox.checked : true,
         chatRetentionDays: chatRetentionSelect ?
           Number(chatRetentionSelect.value) :
           90,

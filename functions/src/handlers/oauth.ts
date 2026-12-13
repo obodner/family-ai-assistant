@@ -21,6 +21,7 @@ import {
 import {decryptToken, encryptToken, KmsClientLike} from "../utils/kms.js";
 import {logAction} from "../utils/auditLog.js";
 import {sanitizeError} from "../utils/sanitize.js";
+import {purgeUserTraces} from "./traces.js";
 import {
   DRIVE_FILE_SCOPE,
   ensureWorkspaceFolder,
@@ -567,7 +568,8 @@ export async function disconnectUserGoogleAccount(
     await batch.commit();
   }
 
-  // Purge session history on disconnect / member removal
+  // Purge session history and Black Box traces on disconnect / removal
+  await purgeUserTraces(deps.db, userId);
   await deps.db
     .collection("users")
     .doc(userId)

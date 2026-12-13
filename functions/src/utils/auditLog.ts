@@ -68,7 +68,9 @@ export type AuditEvent =
   | "drive.expenses_folder_set"
   | "drive.expenses_folder_error"
   | "drive.detach_parent_warning"
-  | "drive.file_removed";
+  | "drive.file_removed"
+  | "trace.source_previewed"
+  | "trace.purged_all";
 
 export interface AuditMetadata {
   userId?: string;

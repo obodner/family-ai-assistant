@@ -2,7 +2,7 @@
 
 **Parent PRD:** [personal-assistant-prd.md](file:///c:/Users/orenb/OneDrive/Desktop/family-ai-assistant/docs/prds/personal-assistant-prd.md)  
 **Related PRDs:** [sprint-2-vertex-ai-tools.md](file:///c:/Users/orenb/OneDrive/Desktop/family-ai-assistant/docs/prds/sprint-2-vertex-ai-tools.md), [sprint-3-confirmed-actions.md](file:///c:/Users/orenb/OneDrive/Desktop/family-ai-assistant/docs/prds/sprint-3-confirmed-actions.md)  
-**Status:** Draft — Ready for Approval · **Date:** 2026-12-13
+**Status:** Approved · **Date:** 2026-12-13
 
 ---
 
@@ -28,7 +28,7 @@ Mixing deterministic system facts with LLM rationalizations creates a false sens
    - When a `pending_actions` card is created (e.g., `create_event`, `create_task`, `add_expense_receipt`), the card displays:
      - **External-Content Radar Badge (when `readExternalData === true`):** **`⚠️ נוצר אחרי קריאת תוכן חיצוני`** (prominent amber badge).
      - **Per-Field Source Tags:** Code-assigned provenance per field (e.g., `כותרת` → `✉️ מהמייל`, `מועד` → `✉️ מהמייל`, `יומן` → `⚙️ מההגדרות שלך`). Fields derived from external content are subtly highlighted.
-     - **Live Source Line & Preview (`[הצג מייל ↗]`):** Clicking **הצג מייל** (or **הצג אירוע / קובץ**) fetches the live subject, sender, and snippet/metadata on demand from Google using the user's own KMS-decrypted OAuth token—without storing email bodies/subjects in Firestore traces.
+     - **Live Source Preview (`[הצג מקור ↗]`):** Subject, sender, and snippet are **not** shown automatically on the card; they are fetched live on demand from Google **only after the user clicks `הצג מקור`** (using the user's own KMS-decrypted OAuth token, with nothing persisted to Firestore traces).
 3. **"איך הגעתי לזה" (Black Box Timeline Drawer):**
    - Tapping the source pills opens an expandable card split into two clearly labeled sections:
      1. **`עובדות · נרשמו על ידי המערכת`:**
@@ -39,7 +39,8 @@ Mixing deterministic system facts with LLM rationalizations creates a false sens
      2. **`הסבר · נכתב על ידי המודל, לא הוכחה`:**
         - Optional short model explanation rendered in a visually distinct muted box.
 4. **Controls & Retention (`⚙️ הגדרות`):**
-   - Controlled by the user's existing `chatRetentionDays` setting (`0` / `7` / `30` / `90` days) in `users/{userId}/config/preferences`.
+   - Controlled by a dedicated **`blackBoxEnabled` toggle** in `users/{userId}/config/preferences` (default `true` — users can turn off trace storage & UI pills anytime, while backend security isolation always remains active).
+   - Trace retention follows `chatRetentionDays` (`0` / `7` / `30` / `90` days, default `90`).
    - Clearing chat history (`DELETE /assistant/api/chat`) or disconnecting Google (`POST /assistant/api/oauth/disconnect`) immediately purges all user traces.
 
 ---
@@ -100,13 +101,14 @@ Mixing deterministic system facts with LLM rationalizations creates a false sens
 
 ---
 
-## 7. Success Metrics & Open Questions
+## 7. Approved Decisions & Metrics
+
+### Approved Decisions
+- **Retention & Default UI:** Synced with `chatRetentionDays` (default 90 days); details collapsed behind Source Pills by default.
+- **Live Source Details:** Sender and subject are fetched live **only after clicking `הצג מקור`**.
+- **v1 Scope:** Phases 1 + 2; inline prose citations deferred to Phase 3.
+- **Toggleable Core Layer (Not a Skill):** Implemented as core system middleware controlled by `blackBoxEnabled` in `⚙️ הגדרות` rather than a Skill.
 
 ### Metrics
-- **Source Inspection Rate:** % of `pending_actions` approvals where the user tapped **הצג מייל / מקור** before confirming.
+- **Source Inspection Rate:** % of `pending_actions` approvals where the user tapped **הצג מקור** before confirming.
 - **External-Content Rejection Lift:** Rejection rate of `pending_actions` tagged `⚠️ נוצר אחרי קריאת תוכן חיצוני` compared to untagged proposals (verifying the radar helps users catch unwanted/injected proposals).
-
-### Open Questions for Approval
-1. **Default Trace Retention & Detail Level:** Sync trace TTL with `chatRetentionDays` (7/30/90 days, default 90) and keep details collapsed behind Source Pills by default?
-2. **Sender & Subject on Card vs. On-Click:** Show `"מקור: מייל מ..., נושא ..."` directly on the confirmation card (fetched live when rendering open `pending_actions`), or only after clicking **הצג מקור**? *(Showing it on the card for open `pending_actions` as in your mockup is super helpful and requires zero Firestore storage!)*
-3. **Prose Citations in v1:** Confirm deferring inline prose citations to **Phase 3** (and shipping Phases 1 + 2 first).

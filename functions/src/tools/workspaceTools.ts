@@ -45,6 +45,7 @@ import {
   fetchOpenTasksForDuplicateCheck,
   TravelEstimatorFn,
 } from "../utils/scheduleCollision.js";
+import {TraceRecorder} from "../handlers/traces.js";
 import {createPendingResearchJob} from "../handlers/research.js";
 import {createUserRoutine} from "../handlers/routines.js";
 import {
@@ -665,6 +666,7 @@ export interface WorkspaceToolDeps {
   attachmentMimeType?: string;
   pendingTurnEvents?: ExistingCalendarEvent[];
   travelEstimator?: TravelEstimatorFn;
+  traceRecorder?: TraceRecorder;
 }
 
 /**
@@ -751,6 +753,21 @@ export async function executeWorkspaceTool(
         }
       }
     }
+    const sid = deps.traceRecorder?.addSource(
+      "web_search",
+      `חיפוש ברשת: "${parsed.data.query}"`,
+      {isExternal: true}
+    );
+    deps.traceRecorder?.addOutbound(
+      "web_search",
+      "חיפוש ברשת",
+      parsed.data.query
+    );
+    deps.traceRecorder?.addStep(
+      "outbound",
+      `נשלח חיפוש ברשת: "${parsed.data.query}".`,
+      sid ? [sid] : undefined
+    );
     logAction("tool.executed", {userId, toolName, resultCount: answer ? 1 : 0});
     return wrapUntrustedData("web_search", {answer});
   }
@@ -766,6 +783,15 @@ export async function executeWorkspaceTool(
       parsed.data.title,
       parsed.data.brief,
       parsed.data.docType
+    );
+    deps.traceRecorder?.addOutbound(
+      "deep_research",
+      `בריף מחקר עומק (${parsed.data.title})`,
+      parsed.data.brief
+    );
+    deps.traceRecorder?.addStep(
+      "outbound",
+      `נוצר בריף מחקר עומק "${parsed.data.title}" וממתין לאישור.`
     );
     return JSON.stringify({
       status: "awaiting_user_approval",
@@ -1050,11 +1076,23 @@ export async function executeWorkspaceTool(
       deps.db,
       userId,
       "add_expense_receipt",
-      validated
+      validated,
+      Date.now(),
+      deps.traceRecorder ?
+        {
+          traceId: deps.traceRecorder.turnId,
+          readExternalData: true,
+          ...deps.traceRecorder.buildFieldProvenance("add_expense_receipt"),
+        } :
+        undefined
     );
     if (!actionId) {
       return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
     }
+    deps.traceRecorder?.addStep(
+      "propose",
+      "נוצרה הצעה להוספת הוצאה לגיליון, והיא ממתינה לאישור."
+    );
 
     // Hold the ephemeral attachment for the 15-min pending action TTL so it
     // survives until Drive upload is verified (or user rejects/expires).
@@ -1198,11 +1236,25 @@ export async function executeWorkspaceTool(
         deps.db,
         userId,
         actionTool,
-        payloadWithWarnings
+        payloadWithWarnings,
+        Date.now(),
+        deps.traceRecorder ?
+          {
+            traceId: deps.traceRecorder.turnId,
+            readExternalData:
+              deps.traceRecorder.readExternalData ||
+              Boolean(deps.requireWriteApproval),
+            ...deps.traceRecorder.buildFieldProvenance(actionTool),
+          } :
+          undefined
       );
       if (!actionId) {
         return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
       }
+      deps.traceRecorder?.addStep(
+        "propose",
+        "נוצרה הצעה אחת, והיא ממתינה לאישור. שום דבר לא נכתב בפועל."
+      );
       if (
         (toolName === "create_event" || toolName === "propose_update_event") &&
         validated.startIso &&
@@ -1323,6 +1375,17 @@ export async function executeWorkspaceTool(
         };
       })
     );
+    deps.traceRecorder?.markServiceUsed("gmail");
+    const sid = deps.traceRecorder?.addSource(
+      "gmail_search",
+      `חיפוש במייל: "${parsed.data.query}"`,
+      {count: summaries.length, isExternal: true}
+    );
+    deps.traceRecorder?.addStep(
+      "read",
+      `חיפוש במייל: "${parsed.data.query}". נמצאו ${summaries.length} הודעות.`,
+      sid ? [sid] : undefined
+    );
     logAction("tool.executed", {
       userId,
       toolName,
@@ -1350,6 +1413,30 @@ export async function executeWorkspaceTool(
       id: m.id,
       snippet: (m.snippet ?? "").slice(0, MAX_BODY_CHARS),
     }));
+    deps.traceRecorder?.markServiceUsed("gmail");
+    const sid = deps.traceRecorder?.addSource(
+      "gmail_thread",
+      "מייל מהתיבה שלך",
+      {externalId: parsed.data.threadId, count: msgs.length, isExternal: true}
+    );
+    deps.traceRecorder?.addStep(
+      "read",
+      "נקרא מייל אחד (תוכן חיצוני, מבודד מהוראות).",
+      sid ? [sid] : undefined
+    );
+    const injRe = new RegExp(
+      "(ignore\\s+(all\\s+)?previous\\s+instructions|" +
+        "התעלם\\s+מ(כל\\s+)?ההוראות|העבר\\s+עותק|" +
+        "forward\\s+(all|emails)\\s+to)",
+      "i"
+    );
+    for (const m of msgs) {
+      const hit = m.snippet.match(injRe);
+      if (hit) {
+        deps.traceRecorder?.markSuspicious(hit[0]);
+        break;
+      }
+    }
     logAction("tool.executed", {userId, toolName, resultCount: msgs.length});
     return wrapUntrustedData("gmail", msgs);
   }
@@ -1385,6 +1472,17 @@ export async function executeWorkspaceTool(
         start: e.start?.dateTime ?? e.start?.date ?? "",
         end: e.end?.dateTime ?? e.end?.date ?? "",
       }));
+    deps.traceRecorder?.markServiceUsed("calendar");
+    const sid = deps.traceRecorder?.addSource(
+      "calendar_window",
+      "יומן Google",
+      {count: events.length, isExternal: false}
+    );
+    deps.traceRecorder?.addStep(
+      "read",
+      `נבדק היומן (${events.length} אירועים).`,
+      sid ? [sid] : undefined
+    );
     logAction("tool.executed", {userId, toolName, resultCount: events.length});
     return wrapUntrustedData("calendar", events);
   }
@@ -1494,6 +1592,17 @@ export async function executeWorkspaceTool(
       modifiedTime: f.modifiedTime,
       webViewLink: f.webViewLink,
     }));
+    deps.traceRecorder?.markServiceUsed("drive");
+    const sid = deps.traceRecorder?.addSource(
+      "drive_list",
+      "קבצי Google Drive",
+      {count: items.length, isExternal: false}
+    );
+    deps.traceRecorder?.addStep(
+      "read",
+      `נבדקה רשימת קבצי Drive (${items.length} קבצים).`,
+      sid ? [sid] : undefined
+    );
     logAction("tool.executed", {userId, toolName, resultCount: items.length});
     return wrapUntrustedData("gdrive", items);
   }
@@ -1510,6 +1619,17 @@ export async function executeWorkspaceTool(
         parsed.data.fileId,
         accessToken,
         fetchImpl
+      );
+      deps.traceRecorder?.markServiceUsed("drive");
+      const sid = deps.traceRecorder?.addSource(
+        "drive_file",
+        "קובץ מ-Google Drive",
+        {externalId: parsed.data.fileId, isExternal: true}
+      );
+      deps.traceRecorder?.addStep(
+        "read",
+        "נקרא תוכן קובץ מ-Drive (תוכן חיצוני, מבודד מהוראות).",
+        sid ? [sid] : undefined
       );
       logAction("tool.executed", {userId, toolName});
       return wrapUntrustedData("gdrive", data);
@@ -1549,6 +1669,17 @@ export async function executeWorkspaceTool(
     status: t.status ?? "",
     due: t.due ?? "",
   }));
+  deps.traceRecorder?.markServiceUsed("tasks");
+  const sid = deps.traceRecorder?.addSource(
+    "tasks_list",
+    "רשימת משימות",
+    {count: tasks.length, isExternal: false}
+  );
+  deps.traceRecorder?.addStep(
+    "read",
+    `נקראו ${tasks.length} משימות פתוחות.`,
+    sid ? [sid] : undefined
+  );
   logAction("tool.executed", {userId, toolName, resultCount: tasks.length});
   return wrapUntrustedData("tasks", tasks);
 }

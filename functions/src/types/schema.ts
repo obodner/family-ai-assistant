@@ -103,6 +103,7 @@ export interface UserPreferences {
   expensesReceiptsFolderName?: string | null;
   voiceEnabled?: boolean;
   memoryEnabled?: boolean;
+  blackBoxEnabled?: boolean;
   chatRetentionDays?: ChatRetentionDays;
   familySharedEnabled: boolean;
   systemPromptCustom?: string;
@@ -125,6 +126,7 @@ export const UserPreferencesSchema = z.object({
   expensesReceiptsFolderName: z.string().max(150).nullable().optional(),
   voiceEnabled: z.boolean().default(true),
   memoryEnabled: z.boolean().default(true),
+  blackBoxEnabled: z.boolean().default(true),
   chatRetentionDays: ChatRetentionDaysSchema.default(90),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
@@ -157,6 +159,8 @@ export interface SessionMessage {
   role: "user" | "model";
   content: string;
   kind?: "chat" | "routine";
+  traceId?: string;
+  sourceSummary?: string;
   timestamp: Timestamp;
 }
 
@@ -164,6 +168,8 @@ export const SessionMessageSchema = z.object({
   role: z.enum(["user", "model"]),
   content: z.string().min(1).max(16000),
   kind: z.enum(["chat", "routine"]).optional(),
+  traceId: z.string().min(4).max(128).optional(),
+  sourceSummary: z.string().max(300).optional(),
   timestamp: z.instanceof(Timestamp),
 });
 
@@ -312,6 +318,7 @@ export const UpdatePreferencesRequestSchema = z.object({
   expensesSheetTabName: z.string().trim().min(1).max(100).nullable().optional(),
   voiceEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
+  blackBoxEnabled: z.boolean().optional(),
   chatRetentionDays: ChatRetentionDaysSchema.optional(),
   familySharedEnabled: z.boolean().default(false),
   systemPromptCustom: z.string().max(1000).optional(),
@@ -367,6 +374,20 @@ export const UpdateEventPayloadSchema = z.object({
   conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
+export type FieldOriginKind =
+  | "external_email"
+  | "external_drive"
+  | "external_web"
+  | "external_attachment"
+  | "user_settings"
+  | "user_prompt";
+
+export interface FieldProvenanceEntry {
+  sourceId?: string;
+  origin: FieldOriginKind;
+  labelHe: string;
+}
+
 export interface PendingActionDoc {
   userId: string;
   toolName: PendingActionTool;
@@ -374,9 +395,76 @@ export interface PendingActionDoc {
   payloadHash: string;
   status: "pending" | "approved" | "executed" | "rejected" | "expired";
   executionKey: string;
+  traceId?: string;
+  readExternalData?: boolean;
+  fieldProvenance?: Record<string, FieldProvenanceEntry>;
+  primarySourceId?: string;
   createdAt: Timestamp;
   expiresAt: Timestamp;
   executedAt?: Timestamp;
+}
+
+export type TraceSourceKind =
+  | "gmail_search"
+  | "gmail_thread"
+  | "calendar_window"
+  | "tasks_list"
+  | "drive_list"
+  | "drive_file"
+  | "web_search"
+  | "attachment";
+
+export interface TraceSource {
+  sourceId: string;
+  kind: TraceSourceKind;
+  labelHe: string;
+  externalId?: string;
+  count?: number;
+  isExternal: boolean;
+}
+
+export interface TraceStep {
+  kind:
+    | "read"
+    | "check"
+    | "propose"
+    | "execute"
+    | "outbound"
+    | "negative"
+    | "radar";
+  labelHe: string;
+  sourceIds?: string[];
+  timestampMs: number;
+}
+
+export interface TraceOutboundEvent {
+  target: "web_search" | "deep_research";
+  labelHe: string;
+  payloadPreview: string;
+}
+
+export interface TraceDoc {
+  userId: string;
+  turnId: string;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+  permissionSnapshot: {
+    gmailLevel: string;
+    calendarLevel: string;
+    tasksLevel: string;
+    driveLevel: string;
+    familySharedEnabled: boolean;
+  };
+  sources: TraceSource[];
+  steps: TraceStep[];
+  outboundEvents: TraceOutboundEvent[];
+  negativeServices: string[];
+  securityFlags: {
+    readExternalData: boolean;
+    suspiciousContentDetected: boolean;
+    suspiciousSnippet?: string;
+  };
+  modelExplanation?: string;
 }
 
 export const VoiceTranscribeRequestSchema = z.object({

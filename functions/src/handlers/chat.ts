@@ -30,6 +30,7 @@ import {listOpenResearchJobs} from "./research.js";
 import {logAction} from "../utils/auditLog.js";
 import {formatExpenseCategoriesForPrompt} from "../utils/expenseCategories.js";
 import {ExistingCalendarEvent} from "../utils/scheduleCollision.js";
+import {purgeUserTraces, TraceRecorder} from "./traces.js";
 import {
   sanitizeXmlVar,
   stripAllUrls,
@@ -469,6 +470,7 @@ export async function handleChatClear(
       },
       {merge: true}
     );
+  await purgeUserTraces(deps.db, session.userId);
   logAction("chat.cleared", {userId: session.userId});
   res.status(200).json({status: "cleared"});
 }
@@ -553,6 +555,8 @@ export async function handleChatHistoryGet(
     content: m.content,
     kind: m.kind ?? "chat",
     timestampMs: m.timestamp.toMillis(),
+    ...(m.traceId ? {traceId: m.traceId} : {}),
+    ...(m.sourceSummary ? {sourceSummary: m.sourceSummary} : {}),
   }));
   res.status(200).json({messages, pendingActions, pendingResearchJobs});
 }
@@ -1157,6 +1161,19 @@ export async function processAssistantTurn(
     ]);
 
     const pendingTurnEvents: ExistingCalendarEvent[] = [];
+    const traceRecorder =
+      prefs.blackBoxEnabled !== false ?
+        new TraceRecorder(
+          userId,
+          payload.messageId || crypto.randomUUID(),
+          prefs,
+          nowMs
+        ) :
+        undefined;
+    if (traceRecorder && attachmentParts.length > 0) {
+      traceRecorder.addSource("attachment", "קובץ מצורף", {isExternal: true});
+      traceRecorder.addStep("read", "נקרא קובץ מצורף (מבודד מהוראות).");
+    }
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (await isTurnCancelled(deps.db, userId)) {
@@ -1232,6 +1249,7 @@ export async function processAssistantTurn(
                 attachmentId: payload.attachmentId,
                 attachmentMimeType: attData?.mimeType,
                 pendingTurnEvents,
+                traceRecorder,
               },
               userId,
               toolName,
@@ -1273,9 +1291,20 @@ export async function processAssistantTurn(
       stripAllUrls(finalRawText) ||
       "לא הצלחתי לנסח תשובה כרגע, נסה/י שוב בעוד רגע.";
 
+    const retentionDays = prefs.chatRetentionDays ?? 90;
+    let traceMetaForMsg: {traceId?: string; sourceSummary?: string} = {};
+    if (traceRecorder) {
+      await traceRecorder.save(deps.db, retentionDays).catch(() => undefined);
+      traceMetaForMsg = {
+        traceId: traceRecorder.turnId,
+        sourceSummary: traceRecorder.buildSourceSummary(),
+      };
+    }
+
     const modelMsg: SessionMessage = {
       role: "model",
       content: safeReply,
+      ...traceMetaForMsg,
       timestamp: Timestamp.fromMillis(nowMs),
     };
 
@@ -1290,7 +1319,6 @@ export async function processAssistantTurn(
         modelMsg,
       ];
 
-    const retentionDays = prefs.chatRetentionDays ?? 90;
     const updatedMessages = pruneMessagesByRetention(
       [...existingHistory, ...toAppend],
       retentionDays,
