@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="referrer" content="no-referrer" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
   <meta name="theme-color" content="#2563eb" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/logo.png" type="image/png" />
   <link rel="apple-touch-icon" href="/logo.png" />
   <title>העוזר האישי</title>
-  <link rel="stylesheet" href="/styles.css?v=36" />
+  <link rel="stylesheet" href="/styles.css?v=42" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://apis.google.com/js/api.js" async defer></script>
 </head>
@@ -129,6 +129,17 @@
 
       <section id="docs-card" class="card hidden">
         <div id="docs-list-view">
+          <div id="expenses-docs-section" class="drive-workspace-section hidden">
+            <div class="drive-section-header">
+              <div>
+                <h2>גיליונות הוצאות</h2>
+                <p class="muted drive-subtitle">גיליון ההוצאות הפעיל ללכידת קבלות (קובצי גיליון בלבד)</p>
+              </div>
+            </div>
+            <div id="expenses-docs-list" class="docs-list"></div>
+            <div class="divider"></div>
+          </div>
+
           <div class="drive-workspace-section">
             <div class="drive-section-header">
               <div>
@@ -284,6 +295,22 @@
             </select>
           </div>
 
+          <div id="expenses-settings-block" class="toggle-row hidden">
+            <span>
+              <strong>לכידת קבלות להוצאות</strong>
+              <small id="expenses-folder-label" class="muted">תיקיית שמירה: קבלות (לפי שנה) ב-TikTak AI Assistant</small>
+              <div class="expenses-actions">
+                <button id="expenses-create-sheet-btn" class="link-btn" type="button">+ צור גיליון הוצאות חדש</button>
+                <button id="expenses-pick-sheet-btn" class="link-btn" type="button">בחר גיליון מ-Drive</button>
+                <button id="expenses-pick-folder-btn" class="link-btn" type="button">בחר תיקייה ב-Drive</button>
+                <button id="expenses-reset-folder-btn" class="link-btn hidden" type="button">אפס לברירת מחדל</button>
+              </div>
+            </span>
+            <select id="expenses-sheet-select" class="level-select">
+              <option value="">לא נבחר גיליון הוצאות</option>
+            </select>
+          </div>
+
           <label class="toggle-row">
             <span>
               <strong>קלט קולי</strong>
@@ -362,6 +389,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=36" defer></script>
+  <script src="/app.js?v=42" defer></script>
 </body>
 </html>

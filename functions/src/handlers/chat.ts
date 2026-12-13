@@ -28,6 +28,8 @@ import {listOpenPendingActions} from "./actions.js";
 import {listUserMemories, MemoryItemView} from "./memories.js";
 import {listOpenResearchJobs} from "./research.js";
 import {logAction} from "../utils/auditLog.js";
+import {formatExpenseCategoriesForPrompt} from "../utils/expenseCategories.js";
+import {ExistingCalendarEvent} from "../utils/scheduleCollision.js";
 import {
   sanitizeXmlVar,
   stripAllUrls,
@@ -720,6 +722,12 @@ function buildSystemInstruction(
       "and family events only when Family Shared is enabled for the " +
       "user. Never expose private emails, tasks, or personal calendar " +
       "details from one family member to another.",
+    "- Calendar & Tasks Collision Checks: If create_event, " +
+      "propose_update_event, or create_task returns conflictWarnings with " +
+      "awaiting_user_approval, clearly warn the user in Hebrew about the " +
+      "time overlap, insufficient travel time, all-day event, unusual " +
+      "hour, or similar open task, and tell them they can approve via " +
+      "the confirmation card or ask for a different time.",
     "- When you compute or propose a date or time, state the weekday, " +
       "date, and time in your reply so the user can catch a mistake.",
     "- Research (propose_research_job): for deep research or multi-day " +
@@ -743,6 +751,24 @@ function buildSystemInstruction(
       "the exact fileId before reading or updating a file. All file " +
       "creations and edits go through a confirmation card; tell the " +
       "user it is waiting for approval.",
+    "- Receipt & Expense Capture (propose_add_expense_receipt): When the " +
+      "user sends an image or PDF attachment:\n" +
+      "  1. If the user explicitly asks for something else (e.g. summarize, " +
+      "translate, solve homework), answer normally and do NOT call " +
+      "propose_add_expense_receipt.\n" +
+      "  2. If the user sent an image/PDF WITHOUT specifying its purpose " +
+      "(no caption or vague caption), ask the user what they want to do " +
+      "with it (e.g. if it looks like a receipt, ask whether to add it " +
+      "to the Expenses Sheet) BEFORE calling propose_add_expense_receipt.\n" +
+      "  3. When the user wants to log a receipt/invoice (or confirmed it), " +
+      "extract: expenseGroup (קבוצת הוצאות), expenseType (סוג ההוצאה), " +
+      "vendor (ספק), invoiceNumber (מספר חשבונית), invoiceDate " +
+      "(תאריך חשבונית), invoiceTime (שעה if visible), amount (סכום הוצאה), " +
+      "and description (תאור). Choose expenseGroup and expenseType from the " +
+      "fixed list below; if none fits, propose the closest new name and " +
+      "tell the user it is not in the fixed list and ask whether to add it.\n" +
+      "Fixed expense categories:\n" +
+      formatExpenseCategoriesForPrompt(),
     "</tools_and_actions>",
     "",
     "<security>",
@@ -1130,34 +1156,48 @@ export async function processAssistantTurn(
       "web_search",
     ]);
 
+    const pendingTurnEvents: ExistingCalendarEvent[] = [];
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (await isTurnCancelled(deps.db, userId)) {
           return "";
         }
-        let result: LlmTurnResult;
-        try {
-          result = await runModel({
-            model,
-            location,
-            systemInstruction,
-            contents,
-            tools: boundTools,
-          });
-        } catch (llmErr) {
-          const status = (llmErr as {status?: number}).status;
-          if (status === 429 || status === 503) {
-            await new Promise((r) => setTimeout(r, 1500));
+        let result: LlmTurnResult | undefined;
+        const backoffMs = [1500, 3500, 7000];
+        let lastLlmErr: unknown;
+        for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+          const tryLoc =
+            attempt === backoffMs.length && location !== "global" ?
+              "global" :
+              location;
+          try {
             result = await runModel({
               model,
-              location,
+              location: tryLoc,
               systemInstruction,
               contents,
               tools: boundTools,
             });
-          } else {
+            lastLlmErr = undefined;
+            break;
+          } catch (llmErr) {
+            lastLlmErr = llmErr;
+            const status = (llmErr as {status?: number}).status;
+            if (
+              (status === 429 || status === 503) &&
+              attempt < backoffMs.length
+            ) {
+              const jitter = Math.floor(Math.random() * 500);
+              await new Promise((r) =>
+                setTimeout(r, backoffMs[attempt] + jitter)
+              );
+              continue;
+            }
             throw llmErr;
           }
+        }
+        if (!result) {
+          throw lastLlmErr ?? new Error("EMPTY_LLM_RESULT");
         }
 
         const calls = result.functionCalls ?? [];
@@ -1189,6 +1229,9 @@ export async function processAssistantTurn(
                 ...deps,
                 blockRoutineCreation: blockRoutines,
                 requireWriteApproval,
+                attachmentId: payload.attachmentId,
+                attachmentMimeType: attData?.mimeType,
+                pendingTurnEvents,
               },
               userId,
               toolName,
@@ -1322,25 +1365,31 @@ export async function processAssistantTurn(
       const attRef = deps.db
         .collection("ephemeral_attachments")
         .doc(payload.attachmentId);
-      for (let i = 0; i < attachmentChunkCount; i++) {
+      const latestAttSnap = await attRef.get().catch(() => null);
+      const latestAttData = latestAttSnap?.exists ?
+        (latestAttSnap.data() as EphemeralAttachmentDoc) :
+        null;
+      if (!latestAttData?.heldForPendingAction) {
+        for (let i = 0; i < attachmentChunkCount; i++) {
+          cleanupPromises.push(
+            attRef
+              .collection("chunks")
+              .doc(String(i))
+              .delete()
+              .catch(() => undefined)
+          );
+        }
         cleanupPromises.push(
           attRef
-            .collection("chunks")
-            .doc(String(i))
             .delete()
-            .catch(() => undefined)
+            .catch((err) =>
+              logger.warn(
+                "Failed deleting ephemeral attachment",
+                sanitizeError(err)
+              )
+            )
         );
       }
-      cleanupPromises.push(
-        attRef
-          .delete()
-          .catch((err) =>
-            logger.warn(
-              "Failed deleting ephemeral attachment",
-              sanitizeError(err)
-            )
-          )
-      );
     }
     await Promise.all(cleanupPromises);
   }

@@ -12,6 +12,7 @@ import {
   Family,
   GoogleOAuthSecret,
   UpdatePreferencesRequestSchema,
+  UserDriveFileDoc,
   UserPreferences,
   UserProfile,
 } from "../types/schema.js";
@@ -79,9 +80,11 @@ import {
   DRIVE_FILE_SCOPE,
   DriveApiDeps,
   handleAttachDriveFiles,
+  handleCreateExpensesSheet,
   handleGetDrivePickerToken,
   handleListDriveFiles,
   handleRemoveDriveFile,
+  handleSetExpensesFolder,
 } from "./drive.js";
 import {
   buildGoogleOAuthClient,
@@ -212,6 +215,11 @@ export async function handleGetPreferences(
       tasksLevel,
       driveLevel,
       driveWorkspaceFolderId: prefs.driveWorkspaceFolderId ?? null,
+      expensesSheetId: prefs.expensesSheetId ?? null,
+      expensesSheetName: prefs.expensesSheetName ?? null,
+      expensesSheetTabName: prefs.expensesSheetTabName ?? null,
+      expensesReceiptsFolderId: prefs.expensesReceiptsFolderId ?? null,
+      expensesReceiptsFolderName: prefs.expensesReceiptsFolderName ?? null,
       voiceEnabled: prefs.voiceEnabled ?? true,
       memoryEnabled: prefs.memoryEnabled ?? true,
       chatRetentionDays: prefs.chatRetentionDays ?? 90,
@@ -306,6 +314,33 @@ export async function handleUpdatePreferences(
   const driveLevel =
     reqDrive === "act" ? "act" : reqDrive === "read" ? "read" : "off";
 
+  let expensesSheetUpdate:
+    | {expensesSheetId: string | null; expensesSheetName: string | null}
+    | undefined;
+  if (parsed.data.expensesSheetId !== undefined) {
+    if (parsed.data.expensesSheetId === null) {
+      expensesSheetUpdate = {expensesSheetId: null, expensesSheetName: null};
+    } else {
+      const sheetSnap = await userRef
+        .collection("drive_files")
+        .doc(parsed.data.expensesSheetId)
+        .get();
+      if (!sheetSnap.exists) {
+        res.status(400).json({error: "Invalid expensesSheetId"});
+        return;
+      }
+      const sheetDoc = sheetSnap.data() as UserDriveFileDoc;
+      if (sheetDoc.fileType !== "sheet") {
+        res.status(400).json({error: "Expenses target must be a Google Sheet"});
+        return;
+      }
+      expensesSheetUpdate = {
+        expensesSheetId: sheetDoc.fileId,
+        expensesSheetName: sheetDoc.name,
+      };
+    }
+  }
+
   const sanitizedPrefs: UserPreferences = {
     gmailEnabled: gmailLevel === "read" && hasGmailRead,
     calendarEnabled: calendarLevel !== "off" && hasCalRead,
@@ -315,6 +350,10 @@ export async function handleUpdatePreferences(
     calendarLevel,
     tasksLevel,
     driveLevel,
+    ...(expensesSheetUpdate ?? {}),
+    ...(parsed.data.expensesSheetTabName !== undefined ?
+      {expensesSheetTabName: parsed.data.expensesSheetTabName} :
+      {}),
     ...(parsed.data.voiceEnabled !== undefined ?
       {voiceEnabled: parsed.data.voiceEnabled} :
       {}),
@@ -457,6 +496,14 @@ export function createAssistantApp(
     wrap(handleGetDrivePickerToken)
   );
   app.post("/assistant/api/drive/files/attach", wrap(handleAttachDriveFiles));
+  app.post(
+    "/assistant/api/drive/expenses-folder",
+    wrap(handleSetExpensesFolder)
+  );
+  app.post(
+    "/assistant/api/drive/expenses-sheet/create",
+    wrap(handleCreateExpensesSheet)
+  );
   app.delete(
     "/assistant/api/drive/files/:fileId",
     (req, res) => wrap((r, s, d) =>

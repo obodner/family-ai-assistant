@@ -403,7 +403,11 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
         )
       ) as {status: string};
       expect(eventRes.status).toBe("executed");
-      expect(directFetch).toHaveBeenCalledTimes(3);
+      const writeCalls = directFetch.mock.calls.filter((call) => {
+        const init = (call as unknown as [string, RequestInit?])[1];
+        return init?.method === "POST" || init?.method === "PATCH";
+      });
+      expect(writeCalls).toHaveLength(3);
 
       // Indirect prompt injection guard: requireWriteApproval forces approval
       const guardedFetch = vi.fn(async () => ({
@@ -429,7 +433,11 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
       ) as {status: string; actionId?: string};
       expect(guardedTask.status).toBe("awaiting_user_approval");
       expect(guardedTask.actionId).toBeTruthy();
-      expect(guardedFetch).not.toHaveBeenCalled();
+      const guardedWrites = guardedFetch.mock.calls.filter((call) => {
+        const init = (call as unknown as [string, RequestInit?])[1];
+        return init?.method === "POST" || init?.method === "PATCH";
+      });
+      expect(guardedWrites).toHaveLength(0);
     });
 
   it("blocks downgraded calendarLevel and revokes unrequested write scopes",

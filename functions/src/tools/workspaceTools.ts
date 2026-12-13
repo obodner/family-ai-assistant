@@ -17,7 +17,9 @@ import {
   SaveDocumentPayloadSchema,
   SaveMemoryPayloadSchema,
   UserDocumentDoc,
+  UserDriveFileDoc,
   UserPreferences,
+  UserProfile,
 } from "../types/schema.js";
 import {
   createPendingAction,
@@ -25,9 +27,24 @@ import {
 } from "../handlers/actions.js";
 import {
   DRIVE_FILE_SCOPE,
+  findDuplicateExpenseWarning,
+  inspectExpensesSheet,
   listAuthorizedDriveFiles,
   readAuthorizedDriveFile,
 } from "../handlers/drive.js";
+import {
+  checkExpenseCategoryExists,
+  extractYearFromDate,
+} from "../utils/expenseCategories.js";
+import {
+  detectCalendarCollisions,
+  detectSimilarTasks,
+  estimateTravelMinutesOptionA,
+  ExistingCalendarEvent,
+  fetchEventsForCollisionWindow,
+  fetchOpenTasksForDuplicateCheck,
+  TravelEstimatorFn,
+} from "../utils/scheduleCollision.js";
 import {createPendingResearchJob} from "../handlers/research.js";
 import {createUserRoutine} from "../handlers/routines.js";
 import {
@@ -211,6 +228,22 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
         location: {type: Type.STRING, description: "Updated location"},
       },
       required: ["eventId"],
+    },
+  },
+  propose_update_task: {
+    name: "propose_update_task",
+    description:
+      "Propose updating or rescheduling an existing Google Task (e.g., " +
+      "moving its due date from today to tomorrow). Requires user approval.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        taskId: {type: Type.STRING, description: "Google Task ID"},
+        title: {type: Type.STRING, description: "Task title for preview"},
+        notes: {type: Type.STRING, description: "Updated notes"},
+        dueIso: {type: Type.STRING, description: "Updated due ISO-8601"},
+      },
+      required: ["taskId"],
     },
   },
   propose_research_job: {
@@ -411,6 +444,58 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       required: ["fileId", "fileType", "operation"],
     },
   },
+  propose_add_expense_receipt: {
+    name: "propose_add_expense_receipt",
+    description:
+      "Propose logging an attached receipt/invoice (image or PDF) into the " +
+      "user's configured Expenses Google Sheet and archiving the file in " +
+      "Google Drive. Only call when an attachment is present and the user " +
+      "wants to log an expense (or confirmed it is a receipt). Always " +
+      "requires explicit user approval via the confirmation card.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        expenseGroup: {
+          type: Type.STRING,
+          description: "קבוצת הוצאות from the fixed categories list",
+        },
+        expenseType: {
+          type: Type.STRING,
+          description: "סוג ההוצאה matching the group (or proposed new value)",
+        },
+        vendor: {
+          type: Type.STRING,
+          description: "ספק (Supplier / vendor name)",
+        },
+        invoiceNumber: {
+          type: Type.STRING,
+          description: "מספר חשבונית (Invoice or receipt number, if visible)",
+        },
+        invoiceDate: {
+          type: Type.STRING,
+          description: "תאריך חשבונית (e.g. D/M/YYYY or DD/MM/YYYY)",
+        },
+        invoiceTime: {
+          type: Type.STRING,
+          description:
+            "שעה on the receipt (HH:MM) if visible, for duplicate detection",
+        },
+        amount: {
+          type: Type.NUMBER,
+          description: "סכום הוצאה (Total numeric amount)",
+        },
+        currency: {
+          type: Type.STRING,
+          description: "Currency symbol (default ₪)",
+        },
+        description: {
+          type: Type.STRING,
+          description: "תאור (Short Hebrew summary of purchased items/service)",
+        },
+      },
+      required: ["expenseGroup", "vendor", "invoiceDate", "amount"],
+    },
+  },
 };
 
 const TOOL_REQUIREMENTS: Record<
@@ -457,6 +542,11 @@ const TOOL_REQUIREMENTS: Record<
     minLevel: "act",
     allowedScopes: ["https://www.googleapis.com/auth/tasks"],
   },
+  propose_update_task: {
+    service: "tasks",
+    minLevel: "act",
+    allowedScopes: ["https://www.googleapis.com/auth/tasks"],
+  },
   create_event: {
     service: "calendar",
     minLevel: "act",
@@ -483,6 +573,11 @@ const TOOL_REQUIREMENTS: Record<
     allowedScopes: [DRIVE_FILE_SCOPE],
   },
   propose_update_drive_file: {
+    service: "drive",
+    minLevel: "act",
+    allowedScopes: [DRIVE_FILE_SCOPE],
+  },
+  propose_add_expense_receipt: {
     service: "drive",
     minLevel: "act",
     allowedScopes: [DRIVE_FILE_SCOPE],
@@ -566,6 +661,10 @@ export interface WorkspaceToolDeps {
   runWebSearch?: (query: string) => Promise<string>;
   blockRoutineCreation?: boolean;
   requireWriteApproval?: boolean;
+  attachmentId?: string;
+  attachmentMimeType?: string;
+  pendingTurnEvents?: ExistingCalendarEvent[];
+  travelEstimator?: TravelEstimatorFn;
 }
 
 /**
@@ -805,46 +904,340 @@ export async function executeWorkspaceTool(
     return JSON.stringify({error: "TOOL_NOT_AUTHORIZED"});
   }
 
-  // Proposal tools only create pending_actions; they NEVER execute directly.
-  // Direct write tools also downgrade to pending_actions when untrusted
-  // external data (Gmail, web search, attachments) was read in the same turn.
-  const isDirectWriteTool =
-    toolName === "create_task" ||
-    toolName === "complete_task" ||
-    toolName === "create_event";
-  if (
-    toolName.startsWith("propose_") ||
-    (isDirectWriteTool && deps.requireWriteApproval)
-  ) {
-    const actionTool = toolName.replace("propose_", "") as PendingActionTool;
-    const validated = validateActionPayload(actionTool, rawArgs);
+  if (toolName === "propose_add_expense_receipt") {
+    if (!deps.attachmentId) {
+      return JSON.stringify({
+        error: "NO_ATTACHMENT_IN_TURN",
+        message: "אין קבלה מצורפת בהודעה הנוכחית.",
+      });
+    }
+    if (!prefs.expensesSheetId) {
+      return JSON.stringify({
+        error: "EXPENSES_SHEET_NOT_CONFIGURED",
+        message:
+          "לא הוגדר גיליון הוצאות. יש לבחור גיליון הוצאות בהגדרות או במסמכים.",
+      });
+    }
+    const sheetSnap = await deps.db
+      .collection("users")
+      .doc(userId)
+      .collection("drive_files")
+      .doc(prefs.expensesSheetId)
+      .get();
+    if (!sheetSnap.exists) {
+      return JSON.stringify({
+        error: "EXPENSES_SHEET_NOT_AUTHORIZED",
+        message:
+          "גיליון ההוצאות שנבחר אינו מורשה. יש לבחור מחדש דרך Google Picker.",
+      });
+    }
+    const sheetDoc = sheetSnap.data() as UserDriveFileDoc;
+
+    const rawObj =
+      rawArgs && typeof rawArgs === "object" ?
+        (rawArgs as Record<string, unknown>) :
+        {};
+    const vendor = String(rawObj.vendor ?? "").trim() || "ספק";
+    const invoiceDate =
+      String(rawObj.invoiceDate ?? "").trim() || "01/01/2026";
+    const invoiceTime =
+      typeof rawObj.invoiceTime === "string" && rawObj.invoiceTime.trim() ?
+        rawObj.invoiceTime.trim() :
+        undefined;
+    const invoiceNumber = String(rawObj.invoiceNumber ?? "").trim();
+    const amount = Number(rawObj.amount ?? 0);
+    const expenseGroup = String(rawObj.expenseGroup ?? "").trim();
+    const expenseType = String(rawObj.expenseType ?? "").trim();
+
+    const catCheck = checkExpenseCategoryExists(expenseGroup, expenseType);
+    const isNewCategoryOrType = !catCheck.groupExists || !catCheck.typeExists;
+    const newCategoryNote = !catCheck.groupExists ?
+      `קבוצת ההוצאות "${expenseGroup}" אינה קיימת ברשימה הקבועה` +
+        " — האם להוסיף אותה?" :
+      !catCheck.typeExists ?
+        `סוג ההוצאה "${expenseType}" אינו קיים תחת "${expenseGroup}"` +
+          " — האם להוסיף אותו?" :
+        undefined;
+
+    let duplicateWarning: string | undefined;
+    try {
+      const refreshToken = await decryptToken(
+        secret.encryptedRefreshToken,
+        userId,
+        deps.kmsClient
+      );
+      const accessToken = deps.getAccessToken ?
+        await deps.getAccessToken(refreshToken) :
+        await (async () => {
+          const oauthClient = new OAuth2Client(
+            deps.clientId,
+            deps.clientSecret
+          );
+          oauthClient.setCredentials({refresh_token: refreshToken});
+          const tokenRes = await oauthClient.getAccessToken();
+          return tokenRes.token || "";
+        })();
+      if (accessToken) {
+        const inspected = await inspectExpensesSheet(
+          accessToken,
+          prefs.expensesSheetId,
+          prefs.expensesSheetTabName ?? undefined,
+          deps.fetchFn ?? fetch
+        );
+        const dup = findDuplicateExpenseWarning(
+          inspected.headers,
+          inspected.rows,
+          {
+            vendor,
+            invoiceDate,
+            invoiceTime,
+            invoiceNumber,
+            amount,
+          }
+        );
+        if (dup) duplicateWarning = dup;
+      }
+    } catch {
+      // Non-fatal: still allow proposing card if duplicate check fails
+    }
+
+    const extMap: Record<string, string> = {
+      "application/pdf": "pdf",
+      "image/png": "png",
+      "image/webp": "webp",
+      "image/jpeg": "jpg",
+    };
+    const ext = extMap[deps.attachmentMimeType || ""] || "jpg";
+    const dateSlug = invoiceDate.replace(/[/\\.]/g, "-");
+    const receiptFileName = `${vendor} ${dateSlug}.${ext}`;
+    const year = extractYearFromDate(invoiceDate, Date.now());
+    const targetFolderId = prefs.expensesReceiptsFolderId || undefined;
+    const targetFolderName =
+      prefs.expensesReceiptsFolderName || `קבלות ${year}`;
+
+    const candidatePayload = {
+      sheetId: prefs.expensesSheetId,
+      sheetName: sheetDoc.name,
+      ...(prefs.expensesSheetTabName ?
+        {tabName: prefs.expensesSheetTabName} :
+        {}),
+      ...(targetFolderId ? {targetFolderId} : {}),
+      targetFolderName,
+      attachmentId: deps.attachmentId,
+      receiptFileName,
+      expenseGroup,
+      expenseType,
+      vendor,
+      invoiceNumber,
+      invoiceDate,
+      ...(invoiceTime ? {invoiceTime} : {}),
+      amount,
+      currency: String(rawObj.currency ?? "₪").trim() || "₪",
+      description: String(rawObj.description ?? "").trim(),
+      ...(isNewCategoryOrType ? {isNewCategoryOrType: true} : {}),
+      ...(newCategoryNote ? {newCategoryNote} : {}),
+      ...(duplicateWarning ? {duplicateWarning} : {}),
+    };
+
+    const validated = validateActionPayload(
+      "add_expense_receipt",
+      candidatePayload
+    );
     if (!validated) {
       return JSON.stringify({error: "INVALID_ARGUMENTS"});
     }
     const actionId = await createPendingAction(
       deps.db,
       userId,
-      actionTool,
+      "add_expense_receipt",
       validated
     );
     if (!actionId) {
       return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
     }
-    if (isDirectWriteTool && deps.requireWriteApproval) {
-      logAction("tool.blocked", {
-        userId,
-        toolName,
-        reason: "untrusted_data_requires_approval",
-      }, "warn");
-    }
+
+    // Hold the ephemeral attachment for the 15-min pending action TTL so it
+    // survives until Drive upload is verified (or user rejects/expires).
+    await deps.db
+      .collection("ephemeral_attachments")
+      .doc(deps.attachmentId)
+      .set(
+        {
+          heldForPendingAction: true,
+          pendingActionId: actionId,
+          expiresAt: Timestamp.fromMillis(Date.now() + 15 * 60 * 1000),
+        },
+        {merge: true}
+      );
+
     return JSON.stringify({
       status: "awaiting_user_approval",
       actionId,
-      message: isDirectWriteTool ?
-        "External untrusted data was read in this turn. Action proposed " +
-          "for safety; user must approve via the action card." :
-        "Action proposed. User must approve via the action card.",
+      receiptFileName,
+      targetFolderName,
+      sheetName: sheetDoc.name,
+      isNewCategoryOrType,
+      ...(newCategoryNote ? {newCategoryNote} : {}),
+      ...(duplicateWarning ? {duplicateWarning} : {}),
+      message:
+        "Receipt expense row proposed. " +
+        "User must approve via the confirmation card.",
     });
+  }
+
+  // Proposal tools only create pending_actions; they NEVER execute directly.
+  // Direct write tools also downgrade to pending_actions when untrusted
+  // external data was read in the same turn OR when a scheduling collision,
+  // travel-time infeasibility, or duplicate task is detected.
+  const isDirectWriteTool =
+    toolName === "create_task" ||
+    toolName === "complete_task" ||
+    toolName === "create_event";
+  const isCollisionCheckedTool =
+    toolName === "create_event" ||
+    toolName === "propose_update_event" ||
+    toolName === "create_task";
+
+  if (toolName.startsWith("propose_") || isDirectWriteTool) {
+    const actionTool = toolName.replace("propose_", "") as PendingActionTool;
+    const validated = validateActionPayload(actionTool, rawArgs);
+    if (!validated) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+
+    let conflictWarnings: string[] = [];
+    if (isCollisionCheckedTool) {
+      try {
+        const refreshToken = await decryptToken(
+          secret.encryptedRefreshToken,
+          userId,
+          deps.kmsClient
+        );
+        const tok = deps.getAccessToken ?
+          await deps.getAccessToken(refreshToken) :
+          await (async () => {
+            const oauthClient = new OAuth2Client(
+              deps.clientId,
+              deps.clientSecret
+            );
+            oauthClient.setCredentials({refresh_token: refreshToken});
+            const tokenRes = await oauthClient.getAccessToken();
+            return tokenRes.token || "";
+          })();
+        if (tok) {
+          const fetchImpl = deps.fetchFn ?? fetch;
+          if (toolName === "create_task") {
+            const openTasks = await fetchOpenTasksForDuplicateCheck(
+              tok,
+              fetchImpl
+            );
+            conflictWarnings = detectSimilarTasks(
+              String(validated.title ?? ""),
+              openTasks
+            );
+          } else if (validated.startIso && validated.endIso) {
+            let familyId: string | null = null;
+            if (prefs.familySharedEnabled) {
+              const uSnap = await userRef.get();
+              familyId = (uSnap.data() as UserProfile | undefined)?.familyId ??
+                null;
+            }
+            const dayEvents = await fetchEventsForCollisionWindow(
+              tok,
+              String(validated.startIso),
+              String(validated.endIso),
+              fetchImpl,
+              deps.db,
+              familyId
+            );
+            const allEvents = [
+              ...dayEvents,
+              ...(deps.pendingTurnEvents ?? []),
+            ];
+            const estimator: TravelEstimatorFn =
+              deps.travelEstimator ??
+              ((a, b) =>
+                estimateTravelMinutesOptionA(
+                  a,
+                  b,
+                  deps.projectId,
+                  deps.vertexLocation
+                ));
+            conflictWarnings = await detectCalendarCollisions(
+              {
+                title: String(validated.title ?? ""),
+                startIso: String(validated.startIso),
+                endIso: String(validated.endIso),
+                location: validated.location ?
+                  String(validated.location) :
+                  undefined,
+                excludeEventId: validated.eventId ?
+                  String(validated.eventId) :
+                  undefined,
+              },
+              allEvents,
+              estimator
+            );
+          }
+        }
+      } catch {
+        // Non-fatal: collision check failure must not block user actions
+      }
+    }
+
+    if (
+      toolName.startsWith("propose_") ||
+      (isDirectWriteTool &&
+        (deps.requireWriteApproval || conflictWarnings.length > 0))
+    ) {
+      const payloadWithWarnings =
+        conflictWarnings.length > 0 ?
+          {...validated, conflictWarnings: conflictWarnings.slice(0, 10)} :
+          validated;
+      const actionId = await createPendingAction(
+        deps.db,
+        userId,
+        actionTool,
+        payloadWithWarnings
+      );
+      if (!actionId) {
+        return JSON.stringify({error: "TOO_MANY_PENDING_ACTIONS"});
+      }
+      if (
+        (toolName === "create_event" || toolName === "propose_update_event") &&
+        validated.startIso &&
+        validated.endIso &&
+        deps.pendingTurnEvents
+      ) {
+        deps.pendingTurnEvents.push({
+          id: `pending_${actionId}`,
+          summary: String(validated.title ?? "אירוע מוצע"),
+          startIso: String(validated.startIso),
+          endIso: String(validated.endIso),
+          location: validated.location ? String(validated.location) : undefined,
+        });
+      }
+      if (isDirectWriteTool && deps.requireWriteApproval) {
+        logAction("tool.blocked", {
+          userId,
+          toolName,
+          reason: "untrusted_data_requires_approval",
+        }, "warn");
+      }
+      return JSON.stringify({
+        status: "awaiting_user_approval",
+        actionId,
+        ...(conflictWarnings.length > 0 ? {conflictWarnings} : {}),
+        message:
+          conflictWarnings.length > 0 ?
+            "Potential scheduling collision or duplicate detected. " +
+              "Action proposed via confirmation card; warn the user clearly." :
+            isDirectWriteTool ?
+              "External untrusted data was read in this turn. " +
+                "Action proposed for safety; user must approve via card." :
+              "Action proposed. User must approve via the action card.",
+      });
+    }
   }
 
   let accessToken = "";
@@ -1076,6 +1469,14 @@ export async function executeWorkspaceTool(
     );
     if (!r.ok) {
       return JSON.stringify({error: `CALENDAR_HTTP_${r.status}`});
+    }
+    if (deps.pendingTurnEvents && validated.startIso && validated.endIso) {
+      deps.pendingTurnEvents.push({
+        summary: String(validated.title ?? ""),
+        startIso: String(validated.startIso),
+        endIso: String(validated.endIso),
+        location: validated.location ? String(validated.location) : undefined,
+      });
     }
     logAction("tool.executed", {userId, toolName});
     return JSON.stringify({

@@ -4,10 +4,12 @@ import {OAuth2Client} from "google-auth-library";
 import {Request} from "firebase-functions/v2/https";
 import {Response} from "express";
 import {
+  AddExpenseReceiptPayloadSchema,
   CompleteTaskPayloadSchema,
   CreateDriveFilePayloadSchema,
   CreateEventPayloadSchema,
   CreateTaskPayloadSchema,
+  EphemeralAttachmentDoc,
   GoogleOAuthSecret,
   PendingActionDoc,
   PendingActionTool,
@@ -15,6 +17,7 @@ import {
   SessionMessage,
   UpdateDriveFilePayloadSchema,
   UpdateEventPayloadSchema,
+  UpdateTaskPayloadSchema,
   UserPreferences,
 } from "../types/schema.js";
 import {logAction} from "../utils/auditLog.js";
@@ -22,6 +25,7 @@ import {decryptToken, KmsClientLike} from "../utils/kms.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
   DRIVE_FILE_SCOPE,
+  executeAddExpenseReceipt,
   executeCreateDriveFile,
   executeUpdateDriveFile,
 } from "./drive.js";
@@ -79,6 +83,10 @@ export function validateActionPayload(
     const r = CompleteTaskPayloadSchema.safeParse(raw);
     return r.success ? (r.data as Record<string, unknown>) : null;
   }
+  if (toolName === "update_task") {
+    const r = UpdateTaskPayloadSchema.safeParse(raw);
+    return r.success ? (r.data as Record<string, unknown>) : null;
+  }
   if (toolName === "create_event") {
     const r = CreateEventPayloadSchema.safeParse(raw);
     return r.success ? (r.data as Record<string, unknown>) : null;
@@ -97,6 +105,10 @@ export function validateActionPayload(
   }
   if (toolName === "update_drive_file") {
     const r = UpdateDriveFilePayloadSchema.safeParse(raw);
+    return r.success ? (r.data as Record<string, unknown>) : null;
+  }
+  if (toolName === "add_expense_receipt") {
+    const r = AddExpenseReceiptPayloadSchema.safeParse(raw);
     return r.success ? (r.data as Record<string, unknown>) : null;
   }
   return null;
@@ -224,9 +236,14 @@ async function executeApprovedGoogleWrite(
     throw new Error("NEEDS_RECONNECT");
   }
 
-  const isTask = toolName === "create_task" || toolName === "complete_task";
+  const isTask =
+    toolName === "create_task" ||
+    toolName === "update_task" ||
+    toolName === "complete_task";
   const isDrive =
-    toolName === "create_drive_file" || toolName === "update_drive_file";
+    toolName === "create_drive_file" ||
+    toolName === "update_drive_file" ||
+    toolName === "add_expense_receipt";
   const requiredScope = isDrive ?
     DRIVE_FILE_SCOPE :
     isTask ?
@@ -298,6 +315,24 @@ async function executeApprovedGoogleWrite(
     return "המשימה סומנה כהושלמה.";
   }
 
+  if (toolName === "update_task") {
+    const taskId = encodeURIComponent(String(payload.taskId));
+    const r = await fetchImpl(
+      `https://tasks.googleapis.com/tasks/v1/lists/@default/tasks/${taskId}`,
+      {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          ...(payload.title ? {title: payload.title} : {}),
+          ...(payload.notes ? {notes: payload.notes} : {}),
+          ...(payload.dueIso ? {due: payload.dueIso} : {}),
+        }),
+      }
+    );
+    if (!r.ok) throw new Error(`TASKS_HTTP_${r.status}`);
+    return `המשימה "${String(payload.title || "הנבחרת")}" עודכנה בהצלחה.`;
+  }
+
   if (toolName === "create_event") {
     const r = await fetchImpl(
       "https://www.googleapis.com/calendar/v3/calendars/primary/events",
@@ -344,6 +379,24 @@ async function executeApprovedGoogleWrite(
     return (
       `הקובץ "${updated.name}" עודכן בהצלחה.\n` +
       `פתח ב-Google: ${updated.webViewLink}`
+    );
+  }
+
+  if (toolName === "add_expense_receipt") {
+    const saved = await executeAddExpenseReceipt(
+      deps.db,
+      userId,
+      accessToken,
+      payload,
+      fetchImpl,
+      deps.nowMs ? deps.nowMs() : Date.now(),
+      prefs.driveWorkspaceFolderId
+    );
+    return (
+      `הקבלה "${saved.receiptName}" נשמרה בתיקייה "${saved.folderName}" ` +
+      `ונוספה שורה לגיליון "${saved.sheetName}".\n` +
+      `קישור לקבלה: ${saved.receiptUrl}\n` +
+      `פתח גיליון: ${saved.sheetUrl}`
     );
   }
 
@@ -549,6 +602,31 @@ export async function handleRejectAction(
   }
 
   await ref.update({status: "rejected"});
+  if (
+    data.toolName === "add_expense_receipt" &&
+    typeof data.payload?.attachmentId === "string"
+  ) {
+    const attRef = deps.db
+      .collection("ephemeral_attachments")
+      .doc(data.payload.attachmentId);
+    const attSnap = await attRef.get().catch(() => null);
+    const attData = attSnap?.exists ?
+      (attSnap.data() as EphemeralAttachmentDoc) :
+      null;
+    const chunkCount = attData?.chunkCount ?? 0;
+    const deletes: Promise<unknown>[] = [];
+    for (let i = 0; i < chunkCount; i++) {
+      deletes.push(
+        attRef
+          .collection("chunks")
+          .doc(String(i))
+          .delete()
+          .catch(() => undefined)
+      );
+    }
+    deletes.push(attRef.delete().catch(() => undefined));
+    await Promise.all(deletes);
+  }
   logAction("action.rejected", {
     userId: session.userId,
     toolName: data.toolName,
@@ -610,6 +688,31 @@ export async function handleEditAction(
   }
 
   await ref.update({status: "rejected"});
+  if (
+    data.toolName === "add_expense_receipt" &&
+    typeof data.payload?.attachmentId === "string"
+  ) {
+    const attRef = deps.db
+      .collection("ephemeral_attachments")
+      .doc(data.payload.attachmentId);
+    const attSnap = await attRef.get().catch(() => null);
+    const attData = attSnap?.exists ?
+      (attSnap.data() as EphemeralAttachmentDoc) :
+      null;
+    const chunkCount = attData?.chunkCount ?? 0;
+    const deletes: Promise<unknown>[] = [];
+    for (let i = 0; i < chunkCount; i++) {
+      deletes.push(
+        attRef
+          .collection("chunks")
+          .doc(String(i))
+          .delete()
+          .catch(() => undefined)
+      );
+    }
+    deletes.push(attRef.delete().catch(() => undefined));
+    await Promise.all(deletes);
+  }
   logAction("action.rejected", {
     userId: session.userId,
     toolName: data.toolName,

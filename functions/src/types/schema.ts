@@ -96,6 +96,11 @@ export interface UserPreferences {
   tasksLevel?: ReadActLevel;
   driveLevel?: ReadActLevel;
   driveWorkspaceFolderId?: string;
+  expensesSheetId?: string | null;
+  expensesSheetName?: string | null;
+  expensesSheetTabName?: string | null;
+  expensesReceiptsFolderId?: string | null;
+  expensesReceiptsFolderName?: string | null;
   voiceEnabled?: boolean;
   memoryEnabled?: boolean;
   chatRetentionDays?: ChatRetentionDays;
@@ -113,6 +118,11 @@ export const UserPreferencesSchema = z.object({
   tasksLevel: ReadActLevelSchema.optional(),
   driveLevel: ReadActLevelSchema.optional(),
   driveWorkspaceFolderId: z.string().min(5).max(128).optional(),
+  expensesSheetId: z.string().min(5).max(128).nullable().optional(),
+  expensesSheetName: z.string().max(150).nullable().optional(),
+  expensesSheetTabName: z.string().max(100).nullable().optional(),
+  expensesReceiptsFolderId: z.string().min(5).max(128).nullable().optional(),
+  expensesReceiptsFolderName: z.string().max(150).nullable().optional(),
   voiceEnabled: z.boolean().default(true),
   memoryEnabled: z.boolean().default(true),
   chatRetentionDays: ChatRetentionDaysSchema.default(90),
@@ -298,6 +308,8 @@ export const UpdatePreferencesRequestSchema = z.object({
   calendarLevel: ReadActLevelSchema.optional(),
   tasksLevel: ReadActLevelSchema.optional(),
   driveLevel: ReadActLevelSchema.optional(),
+  expensesSheetId: z.string().min(5).max(128).nullable().optional(),
+  expensesSheetTabName: z.string().trim().min(1).max(100).nullable().optional(),
   voiceEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   chatRetentionDays: ChatRetentionDaysSchema.optional(),
@@ -307,12 +319,14 @@ export const UpdatePreferencesRequestSchema = z.object({
 
 export const PendingActionToolSchema = z.enum([
   "create_task",
+  "update_task",
   "complete_task",
   "create_event",
   "update_event",
   "save_memory",
   "create_drive_file",
   "update_drive_file",
+  "add_expense_receipt",
 ]);
 export type PendingActionTool = z.infer<typeof PendingActionToolSchema>;
 
@@ -320,6 +334,7 @@ export const CreateTaskPayloadSchema = z.object({
   title: z.string().trim().min(1).max(200),
   notes: z.string().trim().max(500).optional(),
   dueIso: z.string().datetime({offset: true}).optional(),
+  conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
 export const CompleteTaskPayloadSchema = z.object({
@@ -327,11 +342,20 @@ export const CompleteTaskPayloadSchema = z.object({
   title: z.string().trim().max(200).optional(),
 });
 
+export const UpdateTaskPayloadSchema = z.object({
+  taskId: z.string().regex(/^[a-zA-Z0-9_=-]{2,128}$/),
+  title: z.string().trim().min(1).max(200).optional(),
+  notes: z.string().trim().max(500).optional(),
+  dueIso: z.string().datetime({offset: true}).optional(),
+  conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
+});
+
 export const CreateEventPayloadSchema = z.object({
   title: z.string().trim().min(1).max(200),
   startIso: z.string().datetime({offset: true}),
   endIso: z.string().datetime({offset: true}),
   location: z.string().trim().max(200).optional(),
+  conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
 export const UpdateEventPayloadSchema = z.object({
@@ -340,6 +364,7 @@ export const UpdateEventPayloadSchema = z.object({
   startIso: z.string().datetime({offset: true}).optional(),
   endIso: z.string().datetime({offset: true}).optional(),
   location: z.string().trim().max(200).optional(),
+  conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
 export interface PendingActionDoc {
@@ -507,6 +532,8 @@ export interface EphemeralAttachmentDoc {
   dataBase64: string;
   chunkCount?: number;
   byteSize: number;
+  heldForPendingAction?: boolean;
+  pendingActionId?: string;
   createdAt: Timestamp;
   expiresAt: Timestamp;
 }
@@ -617,6 +644,32 @@ export const UpdateDriveFilePayloadSchema = z.object({
   rows: z.array(z.array(z.string().max(500)).max(20)).max(50).optional(),
   text: z.string().trim().min(1).max(10000).optional(),
   slideTitle: z.string().trim().min(1).max(200).optional(),
+});
+
+export const SetExpensesFolderRequestSchema = z.object({
+  folderId: DriveFileIdSchema.nullable(),
+});
+
+export const AddExpenseReceiptPayloadSchema = z.object({
+  sheetId: DriveFileIdSchema,
+  sheetName: z.string().trim().min(1).max(150).optional(),
+  tabName: z.string().trim().min(1).max(100).optional(),
+  targetFolderId: DriveFileIdSchema.optional(),
+  targetFolderName: z.string().trim().min(1).max(150).optional(),
+  attachmentId: z.string().regex(/^[a-zA-Z0-9_-]{8,128}$/),
+  receiptFileName: z.string().trim().min(1).max(150),
+  expenseGroup: z.string().trim().min(1).max(100),
+  expenseType: z.string().trim().max(100).default(""),
+  vendor: z.string().trim().min(1).max(150),
+  invoiceNumber: z.string().trim().max(100).default(""),
+  invoiceDate: z.string().trim().min(1).max(30),
+  invoiceTime: z.string().trim().max(20).optional(),
+  amount: z.number().finite().nonnegative().max(10_000_000),
+  currency: z.string().trim().max(10).default("₪"),
+  description: z.string().trim().max(500).default(""),
+  isNewCategoryOrType: z.boolean().optional(),
+  newCategoryNote: z.string().trim().max(200).optional(),
+  duplicateWarning: z.string().trim().max(250).optional(),
 });
 
 /**

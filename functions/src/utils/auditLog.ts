@@ -63,6 +63,10 @@ export type AuditEvent =
   | "drive.add_parent_failed"
   | "drive.files_attached"
   | "drive.attach_failed"
+  | "drive.expense_receipt_saved"
+  | "drive.expenses_folder_cleared"
+  | "drive.expenses_folder_set"
+  | "drive.expenses_folder_error"
   | "drive.detach_parent_warning"
   | "drive.file_removed";
 

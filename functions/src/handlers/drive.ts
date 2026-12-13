@@ -3,6 +3,7 @@ import {Request} from "firebase-functions/v2/https";
 import {Response} from "express";
 import {OAuth2Client} from "google-auth-library";
 import {
+  AddExpenseReceiptPayloadSchema,
   ALLOWED_DRIVE_MIMES,
   AllowedDriveMime,
   AttachDriveFilesRequestSchema,
@@ -13,11 +14,18 @@ import {
   DRIVE_MIME_SLIDES,
   DriveFileIdSchema,
   DriveFileType,
+  EphemeralAttachmentDoc,
   GoogleOAuthSecret,
+  SetExpensesFolderRequestSchema,
   UpdateDriveFilePayloadSchema,
   UserDriveFileDoc,
   UserPreferences,
 } from "../types/schema.js";
+import {
+  extractYearFromDate,
+  sanitizeDriveFileName,
+  sanitizeSheetCellValue,
+} from "../utils/expenseCategories.js";
 import {logAction} from "../utils/auditLog.js";
 import {decryptToken, KmsClientLike} from "../utils/kms.js";
 import {sanitizeError} from "../utils/sanitize.js";
@@ -1154,4 +1162,774 @@ export async function handleRemoveDriveFile(
   await fileRef.delete();
   logAction("drive.file_removed", {userId: session.userId});
   res.status(200).json({ok: true});
+}
+
+const DEFAULT_EXPENSE_HEADERS = [
+  "קבוצת הוצאות",
+  "סוג ההוצאה",
+  "ספק",
+  "מספר חשבונית",
+  "תאריך חשבונית",
+  "סכום הוצאה",
+  "תמונה",
+  "תאור",
+] as const;
+
+/**
+ * Idempotently finds or creates the yearly receipts subfolder ("קבלות YYYY")
+ * inside the user's "TikTak AI Assistant" Drive workspace folder.
+ *
+ * @param {Firestore} db Firestore instance.
+ * @param {string} userId Verified owner userId.
+ * @param {string} accessToken Google OAuth access token.
+ * @param {string} year Four-digit year (e.g. "2026").
+ * @param {Function} fetchImpl Fetch implementation.
+ * @param {string} [cachedWorkspaceFolderId] Cached workspace folder ID.
+ * @return {Promise<object>} Folder id and name.
+ */
+export async function ensureExpensesYearFolder(
+  db: Firestore,
+  userId: string,
+  accessToken: string,
+  year: string,
+  fetchImpl: typeof fetch = fetch,
+  cachedWorkspaceFolderId?: string
+): Promise<{folderId: string; folderName: string}> {
+  const parentId = await ensureWorkspaceFolder(
+    db,
+    userId,
+    accessToken,
+    fetchImpl,
+    cachedWorkspaceFolderId
+  );
+  const folderName = `קבלות ${year}`;
+  const q = encodeURIComponent(
+    `name='${folderName}' and '${parentId}' in parents and ` +
+      `mimeType='${DRIVE_MIME_FOLDER}' and trashed=false`
+  );
+  const searchRes = await fetchImpl(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`,
+    {headers: {Authorization: `Bearer ${accessToken}`}}
+  );
+  if (searchRes.ok) {
+    const list = (await searchRes.json()) as {
+      files?: Array<{id?: string; name?: string}>;
+    };
+    const existing = list.files?.[0];
+    if (existing?.id) {
+      return {folderId: existing.id, folderName: existing.name || folderName};
+    }
+  }
+
+  const createRes = await fetchImpl(
+    "https://www.googleapis.com/drive/v3/files?fields=id,name",
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: folderName,
+        mimeType: DRIVE_MIME_FOLDER,
+        parents: [parentId],
+      }),
+    }
+  );
+  if (!createRes.ok) {
+    throw new Error(`DRIVE_CREATE_RECEIPTS_FOLDER_HTTP_${createRes.status}`);
+  }
+  const created = (await createRes.json()) as {id?: string; name?: string};
+  if (!created.id) {
+    throw new Error("DRIVE_CREATE_RECEIPTS_FOLDER_EMPTY_ID");
+  }
+  return {folderId: created.id, folderName: created.name || folderName};
+}
+
+/**
+ * Uploads a receipt image or PDF to Google Drive via multipart upload and
+ * verifies that Drive returned both fileId and webViewLink.
+ *
+ * @param {string} accessToken Google OAuth access token.
+ * @param {string} folderId Target Drive folder ID.
+ * @param {string} fileName Sanitized file name.
+ * @param {string} mimeType File MIME type.
+ * @param {string} dataBase64 Raw base64 file bytes.
+ * @param {Function} fetchImpl Fetch implementation.
+ * @return {Promise<object>} Uploaded file metadata.
+ */
+export async function uploadReceiptToDrive(
+  accessToken: string,
+  folderId: string,
+  fileName: string,
+  mimeType: string,
+  dataBase64: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{fileId: string; name: string; webViewLink: string}> {
+  const safeName = sanitizeDriveFileName(fileName);
+  const boundary = `tiktak_receipt_${Date.now().toString(36)}`;
+  const metadataPart = JSON.stringify({
+    name: safeName,
+    mimeType,
+    parents: [folderId],
+  });
+
+  const fileBytes = Buffer.from(dataBase64, "base64");
+  const preamble = Buffer.from(
+    `--${boundary}\r\n` +
+      "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
+      `${metadataPart}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Type: ${mimeType}\r\n\r\n`,
+    "utf8"
+  );
+  const epilogue = Buffer.from(`\r\n--${boundary}--`, "utf8");
+  const body = Buffer.concat([preamble, fileBytes, epilogue]);
+
+  const uploadRes = await fetchImpl(
+    "https://www.googleapis.com/upload/drive/v3/files" +
+      "?uploadType=multipart&fields=id,name,webViewLink",
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "Content-Type": `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
+  if (!uploadRes.ok) {
+    throw new Error(`DRIVE_UPLOAD_RECEIPT_HTTP_${uploadRes.status}`);
+  }
+  const uploaded = (await uploadRes.json()) as {
+    id?: string;
+    name?: string;
+    webViewLink?: string;
+  };
+  if (!uploaded.id || !uploaded.webViewLink) {
+    throw new Error("DRIVE_UPLOAD_RECEIPT_INCOMPLETE_RESPONSE");
+  }
+  return {
+    fileId: uploaded.id,
+    name: uploaded.name || safeName,
+    webViewLink: uploaded.webViewLink,
+  };
+}
+
+/**
+ * Inspects an Expenses Sheet to read its first tab title, Row 1 headers, and
+ * recent rows for duplicate detection (date, time, supplier, invoice number).
+ *
+ * @param {string} accessToken Google OAuth access token.
+ * @param {string} sheetId Authorized Google Sheet ID.
+ * @param {string | undefined} preferredTab Optional preferred tab name.
+ * @param {Function} fetchImpl Fetch implementation.
+ * @return {Promise<object>} Sheet tab name, headers, and rows.
+ */
+export async function inspectExpensesSheet(
+  accessToken: string,
+  sheetId: string,
+  preferredTab?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{
+  tabName: string;
+  headers: string[];
+  rows: string[][];
+}> {
+  const encId = encodeURIComponent(sheetId);
+  let tabName = preferredTab || "";
+
+  if (!tabName) {
+    const metaRes = await fetchImpl(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encId}` +
+        "?fields=sheets(properties(title))",
+      {headers: {Authorization: `Bearer ${accessToken}`}}
+    );
+    if (metaRes.ok) {
+      const meta = (await metaRes.json()) as {
+        sheets?: Array<{properties?: {title?: string}}>;
+      };
+      tabName = meta.sheets?.[0]?.properties?.title || "Sheet1";
+    } else {
+      tabName = "Sheet1";
+    }
+  }
+
+  const range = encodeURIComponent(`'${tabName.replace(/'/g, "''")}'!A1:J200`);
+  const valsRes = await fetchImpl(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encId}/values/${range}`,
+    {headers: {Authorization: `Bearer ${accessToken}`}}
+  );
+  if (!valsRes.ok) {
+    return {tabName, headers: [...DEFAULT_EXPENSE_HEADERS], rows: []};
+  }
+  const vals = (await valsRes.json()) as {values?: string[][]};
+  const allRows = vals.values ?? [];
+  const headers =
+    allRows.length > 0 && allRows[0].length > 0 ?
+      allRows[0].map((h) => String(h).trim()) :
+      [...DEFAULT_EXPENSE_HEADERS];
+  return {
+    tabName,
+    headers,
+    rows: allRows.slice(1),
+  };
+}
+
+/**
+ * Checks recent sheet rows for a potential duplicate receipt based on
+ * date, time (when present), supplier, or invoice number.
+ *
+ * @param {string[]} headers Sheet header row.
+ * @param {Array<Array<string>>} rows Existing data rows.
+ * @param {object} candidate Candidate receipt fields.
+ * @return {?string} Hebrew duplicate warning or null.
+ */
+export function findDuplicateExpenseWarning(
+  headers: string[],
+  rows: string[][],
+  candidate: {
+    vendor: string;
+    invoiceDate: string;
+    invoiceTime?: string;
+    invoiceNumber?: string;
+    amount: number;
+  }
+): string | null {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
+  const normVendor = norm(candidate.vendor);
+  const normDate = norm(candidate.invoiceDate);
+  const normTime = candidate.invoiceTime ? norm(candidate.invoiceTime) : "";
+  const normInv = candidate.invoiceNumber ? norm(candidate.invoiceNumber) : "";
+
+  const idxOf = (label: string, fallback: number) => {
+    const found = headers.findIndex((h) => h.includes(label));
+    return found >= 0 ? found : fallback;
+  };
+  const vendorIdx = idxOf("ספק", 2);
+  const invIdx = idxOf("מספר חשבונית", 3);
+  const dateIdx = idxOf("תאריך", 4);
+  const amountIdx = idxOf("סכום", 5);
+  const descIdx = idxOf("תאור", 7);
+
+  for (const row of rows) {
+    const rowVendor = norm(String(row[vendorIdx] ?? ""));
+    const rowInv = norm(String(row[invIdx] ?? ""));
+    const rowDate = norm(String(row[dateIdx] ?? ""));
+    const rowDesc = norm(String(row[descIdx] ?? ""));
+    const rowAmountNum = Number(
+      String(row[amountIdx] ?? "").replace(/[^\d.-]/g, "")
+    );
+
+    if (normInv && rowInv && normInv === rowInv && rowVendor === normVendor) {
+      return `חשבונית ${candidate.invoiceNumber} של ` +
+        `${candidate.vendor} כבר קיימת בגיליון.`;
+    }
+    const sameVendorDate =
+      normVendor &&
+      rowVendor === normVendor &&
+      normDate &&
+      rowDate === normDate;
+    if (sameVendorDate) {
+      if (normTime && rowDesc.includes(normTime)) {
+        return `נמצאה הוצאה זהה מתאריך ${candidate.invoiceDate} ` +
+          `בשעה ${candidate.invoiceTime} אצל ${candidate.vendor}.`;
+      }
+      if (
+        !Number.isNaN(rowAmountNum) &&
+        Math.abs(rowAmountNum - candidate.amount) < 0.01
+      ) {
+        return `נמצאה הוצאה דומה (${candidate.amount}) ` +
+          `מתאריך ${candidate.invoiceDate} אצל ${candidate.vendor}.`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Executes a confirmed `add_expense_receipt` pending action:
+ * 1. Loads staged attachment from ephemeral_attachments/{attachmentId}.
+ * 2. Uploads receipt to Drive (verified id + webViewLink).
+ * 3. Appends the sanitized row to the Expenses Sheet.
+ * 4. Deletes ephemeral_attachments/{attachmentId} ONLY after verified upload.
+ *
+ * @param {Firestore} db Firestore instance.
+ * @param {string} userId Verified owner userId.
+ * @param {string} accessToken Google OAuth access token.
+ * @param {Record<string, unknown>} rawPayload Validated action payload.
+ * @param {Function} fetchImpl Fetch implementation.
+ * @param {number} nowMs Current epoch ms.
+ * @param {string} [cachedWorkspaceFolderId] Cached workspace folder ID.
+ * @return {Promise<object>} Result with sheet and receipt links.
+ */
+export async function executeAddExpenseReceipt(
+  db: Firestore,
+  userId: string,
+  accessToken: string,
+  rawPayload: Record<string, unknown>,
+  fetchImpl: typeof fetch = fetch,
+  nowMs = Date.now(),
+  cachedWorkspaceFolderId?: string
+): Promise<{
+  sheetName: string;
+  sheetUrl: string;
+  receiptName: string;
+  receiptUrl: string;
+  folderName: string;
+}> {
+  const payload = AddExpenseReceiptPayloadSchema.parse(rawPayload);
+
+  // 1. Verify sheet is authorized in users/{userId}/drive_files
+  const sheetSnap = await db
+    .collection("users")
+    .doc(userId)
+    .collection("drive_files")
+    .doc(payload.sheetId)
+    .get();
+  if (!sheetSnap.exists) {
+    throw new Error("DRIVE_FILE_NOT_AUTHORIZED");
+  }
+  const sheetDoc = sheetSnap.data() as UserDriveFileDoc;
+
+  // 2. Load staged attachment (including chunks if any)
+  const attRef = db
+    .collection("ephemeral_attachments")
+    .doc(payload.attachmentId);
+  const attSnap = await attRef.get();
+  if (!attSnap.exists) {
+    throw new Error("RECEIPT_ATTACHMENT_EXPIRED");
+  }
+  const attData = attSnap.data() as EphemeralAttachmentDoc;
+  if (attData.userId !== userId) {
+    throw new Error("RECEIPT_ATTACHMENT_FORBIDDEN");
+  }
+
+  let dataBase64 = attData.dataBase64 ?? "";
+  const chunkCount = attData.chunkCount ?? 0;
+  if (chunkCount > 0) {
+    const chunkSnaps = await Promise.all(
+      Array.from({length: chunkCount}, (_, idx) =>
+        attRef.collection("chunks").doc(String(idx)).get()
+      )
+    );
+    dataBase64 = chunkSnaps
+      .map((s) => (s.data()?.data as string | undefined) ?? "")
+      .join("");
+  }
+  if (!dataBase64) {
+    throw new Error("RECEIPT_ATTACHMENT_EMPTY");
+  }
+
+  // 3. Resolve target Drive folder (Picker folder or default "קבלות YYYY")
+  let folderId = payload.targetFolderId;
+  let folderName = payload.targetFolderName || "";
+  if (folderId) {
+    const checkRes = await fetchImpl(
+      "https://www.googleapis.com/drive/v3/files/" +
+        `${encodeURIComponent(folderId)}?fields=id,name,mimeType,trashed`,
+      {headers: {Authorization: `Bearer ${accessToken}`}}
+    );
+    if (!checkRes.ok) {
+      throw new Error(`DRIVE_FOLDER_ACCESS_HTTP_${checkRes.status}`);
+    }
+    const meta = (await checkRes.json()) as {
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      trashed?: boolean;
+    };
+    if (!meta.id || meta.trashed || meta.mimeType !== DRIVE_MIME_FOLDER) {
+      throw new Error("DRIVE_FOLDER_INVALID");
+    }
+    folderName = meta.name || folderName || "תיקייה נבחרת";
+  } else {
+    const year = extractYearFromDate(payload.invoiceDate, nowMs);
+    const ensured = await ensureExpensesYearFolder(
+      db,
+      userId,
+      accessToken,
+      year,
+      fetchImpl,
+      cachedWorkspaceFolderId
+    );
+    folderId = ensured.folderId;
+    folderName = ensured.folderName;
+  }
+
+  // 4. Upload receipt to Drive and verify id + webViewLink
+  const uploaded = await uploadReceiptToDrive(
+    accessToken,
+    folderId,
+    payload.receiptFileName,
+    attData.mimeType,
+    dataBase64,
+    fetchImpl
+  );
+
+  // 5. Inspect Sheet headers & build row aligned to columns
+  const inspected = await inspectExpensesSheet(
+    accessToken,
+    payload.sheetId,
+    payload.tabName,
+    fetchImpl
+  );
+
+  const safeHyperlinkUrl = uploaded.webViewLink.replace(/"/g, "");
+  const safeHyperlinkLabel = sanitizeSheetCellValue(uploaded.name)
+    .replace(/"/g, "");
+  const imageFormula =
+    `=HYPERLINK("${safeHyperlinkUrl}", "${safeHyperlinkLabel}")`;
+  const descWithTime =
+    payload.invoiceTime && !payload.description.includes(payload.invoiceTime) ?
+      [payload.description, payload.invoiceTime].filter(Boolean).join(" · ") :
+      payload.description;
+
+  const valueForHeader = (header: string): string | number => {
+    if (header.includes("קבוצת")) {
+      return sanitizeSheetCellValue(payload.expenseGroup);
+    }
+    if (header.includes("סוג")) {
+      return sanitizeSheetCellValue(payload.expenseType);
+    }
+    if (header.includes("ספק")) {
+      return sanitizeSheetCellValue(payload.vendor);
+    }
+    if (header.includes("מספר חשבונית")) {
+      return sanitizeSheetCellValue(payload.invoiceNumber);
+    }
+    if (header.includes("תאריך")) {
+      return sanitizeSheetCellValue(payload.invoiceDate);
+    }
+    if (header.includes("סכום")) return payload.amount;
+    if (header.includes("תמונה")) return imageFormula;
+    if (header.includes("תאור") || header.includes("תיאור")) {
+      return sanitizeSheetCellValue(descWithTime);
+    }
+    return "";
+  };
+
+  const rowValues = inspected.headers.map(valueForHeader);
+  const encSheetId = encodeURIComponent(payload.sheetId);
+  const appendRange = encodeURIComponent(
+    `'${inspected.tabName.replace(/'/g, "''")}'!A1`
+  );
+  const appendRes = await fetchImpl(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encSheetId}` +
+      `/values/${appendRange}:append` +
+      "?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS",
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({values: [rowValues]}),
+    }
+  );
+  if (!appendRes.ok) {
+    throw new Error(`SHEETS_APPEND_EXPENSE_HTTP_${appendRes.status}`);
+  }
+
+  // 6. Verified Drive upload + Sheet append succeeded -> delete attachment
+  const cleanupPromises: Promise<unknown>[] = [];
+  for (let i = 0; i < chunkCount; i++) {
+    cleanupPromises.push(
+      attRef.collection("chunks").doc(String(i)).delete().catch(() => undefined)
+    );
+  }
+  cleanupPromises.push(attRef.delete().catch(() => undefined));
+  await Promise.all(cleanupPromises);
+
+  logAction("drive.expense_receipt_saved", {
+    userId,
+    mimeType: attData.mimeType,
+  });
+
+  return {
+    sheetName: sheetDoc.name,
+    sheetUrl: sheetDoc.webViewLink,
+    receiptName: uploaded.name,
+    receiptUrl: uploaded.webViewLink,
+    folderName,
+  };
+}
+
+/**
+ * POST /assistant/api/drive/expenses-folder
+ * Validates a Google Picker-selected folder (under drive.file) and saves it as
+ * the user's custom receipt destination folder, or clears it back to default.
+ *
+ * @param {Request} req HTTP request.
+ * @param {Response} res HTTP response.
+ * @param {DriveApiDeps} deps Dependencies.
+ * @return {Promise<void>}
+ */
+export async function handleSetExpensesFolder(
+  req: Request,
+  res: Response,
+  deps: DriveApiDeps
+): Promise<void> {
+  if (req.method !== "POST") {
+    res.status(405).json({error: "Method Not Allowed"});
+    return;
+  }
+  if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
+    res.status(403).json({error: "Forbidden Origin"});
+    return;
+  }
+  const session = await resolveSession(req, deps);
+  if (!session) {
+    res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+  const parsed = SetExpensesFolderRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({error: "Invalid folderId"});
+    return;
+  }
+
+  const prefRef = deps.db
+    .collection("users")
+    .doc(session.userId)
+    .collection("config")
+    .doc("preferences");
+
+  if (!parsed.data.folderId) {
+    await prefRef.set(
+      {
+        expensesReceiptsFolderId: null,
+        expensesReceiptsFolderName: null,
+      },
+      {merge: true}
+    );
+    logAction("drive.expenses_folder_cleared", {userId: session.userId});
+    res.status(200).json({folderId: null, folderName: null});
+    return;
+  }
+
+  try {
+    const {accessToken} = await resolveDriveAccessToken(deps, session.userId);
+    const fetchImpl = deps.fetchFn ?? fetch;
+    const encId = encodeURIComponent(parsed.data.folderId);
+    const metaRes = await fetchImpl(
+      `https://www.googleapis.com/drive/v3/files/${encId}?fields=id,name,mimeType,trashed`,
+      {headers: {Authorization: `Bearer ${accessToken}`}}
+    );
+    if (!metaRes.ok) {
+      res.status(403).json({error: "DRIVE_FOLDER_NOT_AUTHORIZED"});
+      return;
+    }
+    const meta = (await metaRes.json()) as {
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      trashed?: boolean;
+    };
+    if (!meta.id || meta.trashed || meta.mimeType !== DRIVE_MIME_FOLDER) {
+      res.status(400).json({error: "INVALID_DRIVE_FOLDER"});
+      return;
+    }
+    const folderName = meta.name || "תיקייה נבחרת";
+    await prefRef.set(
+      {
+        expensesReceiptsFolderId: meta.id,
+        expensesReceiptsFolderName: folderName,
+      },
+      {merge: true}
+    );
+    logAction("drive.expenses_folder_set", {userId: session.userId});
+    res.status(200).json({folderId: meta.id, folderName});
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "DRIVE_FOLDER_ERROR";
+    if (msg === "NEEDS_RECONNECT" || msg === "DRIVE_SCOPE_MISSING") {
+      res.status(403).json({error: msg});
+      return;
+    }
+    logAction("drive.expenses_folder_error", {
+      userId: session.userId,
+      ...sanitizeError(err),
+    }, "warn");
+    res.status(500).json({error: "Failed to set expenses folder"});
+  }
+}
+
+/**
+ * POST /assistant/api/drive/expenses-sheet/create
+ * Creates a new RTL Google Sheet inside "TikTak AI Assistant" pre-populated
+ * with the 8 Hebrew expense headers, registers it in drive_files, and sets it
+ * as the user's active expensesSheetId.
+ *
+ * @param {Request} req HTTP request.
+ * @param {Response} res HTTP response.
+ * @param {DriveApiDeps} deps Dependencies.
+ * @return {Promise<void>}
+ */
+export async function handleCreateExpensesSheet(
+  req: Request,
+  res: Response,
+  deps: DriveApiDeps
+): Promise<void> {
+  if (req.method !== "POST") {
+    res.status(405).json({error: "Method Not Allowed"});
+    return;
+  }
+  if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
+    res.status(403).json({error: "Forbidden Origin"});
+    return;
+  }
+  const session = await resolveSession(req, deps);
+  if (!session) {
+    res.status(401).json({error: "Unauthorized"});
+    return;
+  }
+
+  try {
+    const {accessToken, prefs} = await resolveDriveAccessToken(
+      deps,
+      session.userId
+    );
+    const fetchImpl = deps.fetchFn ?? fetch;
+    const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+    const year = String(new Date(nowMs).getUTCFullYear());
+    const sheetTitle = `הוצאות ${year}`;
+
+    const folderId = await ensureWorkspaceFolder(
+      deps.db,
+      session.userId,
+      accessToken,
+      fetchImpl,
+      prefs.driveWorkspaceFolderId
+    );
+
+    const createRes = await fetchImpl(
+      "https://sheets.googleapis.com/v4/spreadsheets",
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          properties: {title: sheetTitle, locale: "iw_IL"},
+          sheets: [
+            {
+              properties: {
+                title: "הוצאות",
+                rightToLeft: true,
+              },
+            },
+          ],
+        }),
+      }
+    );
+    if (!createRes.ok) {
+      throw new Error(`SHEETS_CREATE_HTTP_${createRes.status}`);
+    }
+    const created = (await createRes.json()) as {
+      spreadsheetId?: string;
+      spreadsheetUrl?: string;
+    };
+    const fileId = created.spreadsheetId;
+    if (!fileId) {
+      throw new Error("SHEETS_CREATE_EMPTY_ID");
+    }
+
+    // Move into TikTak AI Assistant folder
+    const encId = encodeURIComponent(fileId);
+    const metaRes = await fetchImpl(
+      `https://www.googleapis.com/drive/v3/files/${encId}` +
+        "?fields=parents,webViewLink,modifiedTime",
+      {headers: {Authorization: `Bearer ${accessToken}`}}
+    );
+    let webViewLink =
+      created.spreadsheetUrl ||
+      `https://docs.google.com/spreadsheets/d/${fileId}/edit`;
+    let modifiedTime = new Date(nowMs).toISOString();
+    if (metaRes.ok) {
+      const meta = (await metaRes.json()) as {
+        parents?: string[];
+        webViewLink?: string;
+        modifiedTime?: string;
+      };
+      if (meta.webViewLink) webViewLink = meta.webViewLink;
+      if (meta.modifiedTime) modifiedTime = meta.modifiedTime;
+      const oldParents = (meta.parents ?? [])
+        .filter((p) => p !== folderId)
+        .join(",");
+      const remParam = oldParents ?
+        `&removeParents=${encodeURIComponent(oldParents)}` :
+        "";
+      await fetchImpl(
+        `https://www.googleapis.com/drive/v3/files/${encId}` +
+          `?addParents=${encodeURIComponent(folderId)}${remParam}&fields=id`,
+        {
+          method: "PATCH",
+          headers: {
+            "Authorization": `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+        }
+      );
+    }
+
+    // Populate Row 1 Hebrew headers
+    const headerRange = encodeURIComponent("'הוצאות'!A1:H1");
+    await fetchImpl(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encId}` +
+        `/values/${headerRange}?valueInputOption=USER_ENTERED`,
+      {
+        method: "PUT",
+        headers: {
+          "Authorization": `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({values: [[...DEFAULT_EXPENSE_HEADERS]]}),
+      }
+    );
+
+    const userRef = deps.db.collection("users").doc(session.userId);
+    const driveDoc: UserDriveFileDoc = {
+      fileId,
+      name: sheetTitle,
+      mimeType: DRIVE_MIME_SHEET,
+      fileType: "sheet",
+      webViewLink,
+      modifiedTime,
+      source: "created",
+      addedAt: Timestamp.fromMillis(nowMs),
+    };
+    await Promise.all([
+      userRef.collection("drive_files").doc(fileId).set(driveDoc),
+      userRef
+        .collection("config")
+        .doc("preferences")
+        .set(
+          {
+            expensesSheetId: fileId,
+            expensesSheetName: sheetTitle,
+            expensesSheetTabName: "הוצאות",
+          },
+          {merge: true}
+        ),
+    ]);
+
+    logAction("drive.file_created", {
+      userId: session.userId,
+      mimeType: DRIVE_MIME_SHEET,
+    });
+    res.status(200).json({fileId, name: sheetTitle, webViewLink});
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "SHEETS_CREATE_ERROR";
+    if (msg === "NEEDS_RECONNECT" || msg === "DRIVE_SCOPE_MISSING") {
+      res.status(403).json({error: msg});
+      return;
+    }
+    logAction("drive.expenses_folder_error", {
+      userId: session.userId,
+      ...sanitizeError(err),
+    }, "warn");
+    res.status(500).json({error: "Failed to create expenses sheet"});
+  }
 }

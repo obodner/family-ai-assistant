@@ -94,6 +94,16 @@
   const manageDriveFilesLink = document.getElementById("manage-drive-files-link");
   const driveAddFileBtn = document.getElementById("drive-add-file-btn");
   const driveFilesListEl = document.getElementById("drive-files-list");
+  const expensesDocsSection = document.getElementById("expenses-docs-section");
+  const expensesDocsListEl = document.getElementById("expenses-docs-list");
+  let activeExpensesSheetId = null;
+  const expensesSettingsBlock = document.getElementById("expenses-settings-block");
+  const expensesSheetSelect = document.getElementById("expenses-sheet-select");
+  const expensesFolderLabel = document.getElementById("expenses-folder-label");
+  const expensesPickFolderBtn = document.getElementById("expenses-pick-folder-btn");
+  const expensesResetFolderBtn = document.getElementById("expenses-reset-folder-btn");
+  const expensesCreateSheetBtn = document.getElementById("expenses-create-sheet-btn");
+  const expensesPickSheetBtn = document.getElementById("expenses-pick-sheet-btn");
   const toggleVoice = document.getElementById("toggle-voice");
   const toggleMemory = document.getElementById("toggle-memory");
   const toggleFamily = document.getElementById("toggle-family");
@@ -298,6 +308,24 @@
     chatMessagesEl.textContent = "";
     lastRenderedDateKey = "";
     allChatMessages = [];
+    if (messages.length === 0) {
+      showingWelcomeOnly = true;
+      const greeting = currentDisplayName ?
+        `שלום ${currentDisplayName}! 👋` :
+        "שלום! 👋";
+      const welcomeText =
+        `${greeting}\n` +
+        "אני העוזר האישי שלך ב-TikTak. הנה איך אני יכול לעזור לך:\n\n" +
+        "• 📅 יומן ומשימות: בדיקת לו״ז, תיאום פגישות (עם התראה על התנגשויות וזמני נסיעה) וניהול משימות.\n" +
+        "• 📧 מיילים (Gmail): חיפוש וסיכום הודעות חשובות (קריאה בלבד).\n" +
+        "• 🧾 קבלות והוצאות + Drive: צילום או העלאת קבלה לשמירה ב-Drive והוספה לגיליון ההוצאות, וקריאה/עדכון קבצים.\n" +
+        "• 🔍 מחקר עומק ורוטינות: איסוף מידע מהרשת, שמירת מסמכים ותזכורות מתוזמנות.\n" +
+        "• 🎤 קול, תמונות ומסמכים: אפשר להקליט הודעה קולית או לצרף תמונות ו-PDF ישירות מכאן.\n\n" +
+        "כדי לחבר את חשבון ה-Google שלך ולהתאים הרשאות, אפשר להיכנס ללשונית ⚙️ הגדרות. במה נתחיל?";
+      appendBubble("assistant", welcomeText, Date.now(), "text", true);
+      return;
+    }
+    showingWelcomeOnly = false;
     for (const msg of messages) {
       appendBubble(msg.role, msg.content, msg.timestampMs, msg.kind, true);
     }
@@ -564,10 +592,31 @@
       if (p.slideTitle) lines.push(`כותרת שקופית: ${p.slideTitle}`);
       if (p.text) lines.push(`תוכן: ${String(p.text).slice(0, 250)}`);
     }
+    if (act.toolName === "add_expense_receipt") {
+      if (p.sheetName) lines.push(`גיליון יעד: ${p.sheetName}`);
+      if (p.targetFolderName) lines.push(`תיקיית שמירה: ${p.targetFolderName}`);
+      if (p.receiptFileName) lines.push(`שם קובץ: ${p.receiptFileName}`);
+      if (p.expenseGroup) lines.push(`קבוצת הוצאות: ${p.expenseGroup}`);
+      if (p.expenseType) lines.push(`סוג ההוצאה: ${p.expenseType}`);
+      if (p.vendor) lines.push(`ספק: ${p.vendor}`);
+      if (p.invoiceNumber) lines.push(`מספר חשבונית: ${p.invoiceNumber}`);
+      if (p.invoiceDate) lines.push(`תאריך חשבונית: ${p.invoiceDate}`);
+      if (p.amount !== undefined) lines.push(`סכום הוצאה: ${p.currency || "₪"}${p.amount}`);
+      if (p.description) lines.push(`תאור: ${p.description}`);
+      if (p.newCategoryNote) lines.push(`⚠️ ${p.newCategoryNote}`);
+      if (p.duplicateWarning) lines.push(`⚠️ חשד לכפילות: ${p.duplicateWarning}`);
+    }
+    if (Array.isArray(p.conflictWarnings) && p.conflictWarnings.length > 0) {
+      for (const w of p.conflictWarnings) {
+        lines.push(`⚠️ ${w}`);
+      }
+    }
     return lines.join("\n");
   }
 
   let activeDoc = null;
+  let currentDisplayName = "";
+  let showingWelcomeOnly = false;
   let mediaRecorder = null;
   let audioChunks = [];
   let voiceInterval = null;
@@ -677,12 +726,14 @@
       title.className = "action-card-title";
       const labels = {
         create_task: "אישור יצירת משימה",
+        update_task: "אישור עדכון משימה",
         complete_task: "אישור סיום משימה",
         create_event: "אישור יצירת אירוע ביומן",
         update_event: "אישור עדכון אירוע ביומן",
         save_memory: "שמירה בזיכרון האישי",
         create_drive_file: "אישור יצירת קובץ ב-Google Drive",
         update_drive_file: "אישור עדכון קובץ ב-Google Drive",
+        add_expense_receipt: "אישור שמירת קבלה והוספה לגיליון הוצאות",
       };
       title.textContent = labels[act.toolName] || "אישור פעולה";
       card.appendChild(title);
@@ -969,11 +1020,15 @@
     unauthCard.classList.add("hidden");
     appShell.classList.remove("hidden");
 
-    userNameEl.textContent = data.displayName || "";
-    if (data.displayName) {
-      const personalized = `העוזר האישי של ${data.displayName}`;
+    currentDisplayName = data.displayName || "";
+    userNameEl.textContent = currentDisplayName;
+    if (currentDisplayName) {
+      const personalized = `העוזר האישי של ${currentDisplayName}`;
       if (pageTitleEl) pageTitleEl.textContent = personalized;
       document.title = personalized;
+      if (showingWelcomeOnly) {
+        renderMessages([]);
+      }
     }
     userPhoneEl.textContent = data.maskedPhone ? `(${data.maskedPhone})` : "";
 
@@ -1036,8 +1091,49 @@
     if (upgradeDriveLink) {
       upgradeDriveLink.classList.toggle("hidden", gl.drive === "act");
     }
+    activeExpensesSheetId = data.preferences.expensesSheetId || null;
     if (manageDriveFilesLink) {
       manageDriveFilesLink.classList.toggle("hidden", gl.drive !== "act");
+    }
+    if (expensesSettingsBlock) {
+      expensesSettingsBlock.classList.toggle("hidden", gl.drive !== "act");
+    }
+    if (expensesFolderLabel) {
+      const fName = data.preferences.expensesReceiptsFolderName;
+      expensesFolderLabel.textContent = fName ?
+        `תיקיית שמירה: ${fName}` :
+        "תיקיית שמירה: קבלות (לפי שנה) ב-TikTak AI Assistant";
+    }
+    if (expensesResetFolderBtn) {
+      expensesResetFolderBtn.classList.toggle(
+        "hidden",
+        !data.preferences.expensesReceiptsFolderId
+      );
+    }
+    if (expensesSheetSelect && gl.drive === "act") {
+      try {
+        const dfRes = await fetch("/assistant/api/drive/files", {
+          credentials: "same-origin",
+        });
+        if (dfRes.ok) {
+          const dfData = await dfRes.json();
+          const sheets = (dfData.files || []).filter((f) => f.fileType === "sheet");
+          expensesSheetSelect.textContent = "";
+          const noneOpt = document.createElement("option");
+          noneOpt.value = "";
+          noneOpt.textContent = "לא נבחר גיליון הוצאות";
+          expensesSheetSelect.appendChild(noneOpt);
+          for (const s of sheets) {
+            const opt = document.createElement("option");
+            opt.value = s.fileId;
+            opt.textContent = s.name;
+            expensesSheetSelect.appendChild(opt);
+          }
+          expensesSheetSelect.value = data.preferences.expensesSheetId || "";
+        }
+      } catch {
+        // ignore non-fatal sheet list fetch error
+      }
     }
 
     const hasExcessScope =
@@ -1089,7 +1185,7 @@
     }
 
     const icons = {sheet: "📊", doc: "📝", slides: "📽️"};
-    for (const f of data.files) {
+    const buildDriveRow = (f) => {
       const row = document.createElement("div");
       row.className = "drive-file-item";
 
@@ -1152,7 +1248,28 @@
 
       row.appendChild(meta);
       row.appendChild(actions);
-      driveFilesListEl.appendChild(row);
+      return row;
+    };
+
+    const expenseSheets = activeExpensesSheetId ?
+      (data.files || []).filter(
+        (f) => f.fileType === "sheet" && f.fileId === activeExpensesSheetId
+      ) :
+      [];
+    if (expensesDocsSection && expensesDocsListEl) {
+      expensesDocsListEl.textContent = "";
+      const hasExpenseSheets = expenseSheets.length > 0;
+      expensesDocsSection.classList.toggle("hidden", !hasExpenseSheets);
+      for (const f of expenseSheets) {
+        expensesDocsListEl.appendChild(buildDriveRow(f));
+      }
+    }
+
+    const otherDriveFiles = (data.files || []).filter(
+      (f) => !expenseSheets.some((es) => es.fileId === f.fileId)
+    );
+    for (const f of otherDriveFiles) {
+      driveFilesListEl.appendChild(buildDriveRow(f));
     }
   }
 
@@ -1254,6 +1371,194 @@
   if (manageDriveFilesLink) {
     manageDriveFilesLink.addEventListener("click", () => {
       tabDocs.click();
+    });
+  }
+
+  async function openSettingsDrivePicker({btn, buildView, onPicked}) {
+    if (!btn) return;
+    btn.disabled = true;
+    showBanner("פותח את Google Picker...", false);
+    try {
+      const tokenRes = await fetch("/assistant/api/drive/picker-token", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      if (!tokenRes.ok) {
+        const err = await tokenRes.json().catch(() => ({}));
+        const msg =
+          err.error === "DRIVE_SCOPE_MISSING" ?
+            "יש לאשר גישה ל-Google Drive בהגדרות תחילה." :
+            "לא ניתן לפתוח את Google Picker כרגע.";
+        showBanner(msg, true);
+        showPrefsFeedback(msg, true);
+        return;
+      }
+      const {accessToken, apiKey, appId} = await tokenRes.json();
+      if (!window.gapi || !window.gapi.load) {
+        const msg = "ספריית Google Picker עדיין בטעינה, נסה/י שוב בעוד רגע.";
+        showBanner(msg, true);
+        showPrefsFeedback(msg, true);
+        return;
+      }
+      await new Promise((resolve, reject) => {
+        window.gapi.load("picker", {callback: resolve, onerror: reject});
+      });
+      const view = buildView();
+      const picker = new window.google.picker.PickerBuilder()
+        .setAppId(appId)
+        .setOAuthToken(accessToken)
+        .setDeveloperKey(apiKey)
+        .setLocale("he")
+        .addView(view)
+        .setCallback(async (pickData) => {
+          if (
+            pickData.action !== window.google.picker.Action.PICKED ||
+            !Array.isArray(pickData.docs) ||
+            pickData.docs.length === 0
+          ) {
+            return;
+          }
+          await onPicked(pickData.docs[0]);
+        })
+        .build();
+      picker.setVisible(true);
+    } catch {
+      const msg = "שגיאה בפתיחת Google Picker.";
+      showBanner(msg, true);
+      showPrefsFeedback(msg, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  if (expensesPickFolderBtn) {
+    expensesPickFolderBtn.addEventListener("click", () => {
+      openSettingsDrivePicker({
+        btn: expensesPickFolderBtn,
+        buildView: () =>
+          new window.google.picker.DocsView()
+            .setIncludeFolders(true)
+            .setSelectFolderEnabled(true)
+            .setMimeTypes("application/vnd.google-apps.folder"),
+        onPicked: async (doc) => {
+          const setRes = await fetch("/assistant/api/drive/expenses-folder", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({folderId: doc.id}),
+          });
+          if (setRes.ok) {
+            showBanner("תיקיית שמירת הקבלות עודכנה.", false);
+            showPrefsFeedback("תיקיית שמירת הקבלות עודכנה.", false);
+            await loadPreferences();
+          } else {
+            showBanner("בחירת התיקייה נכשלה.", true);
+            showPrefsFeedback("בחירת התיקייה נכשלה.", true);
+          }
+        },
+      });
+    });
+  }
+
+  if (expensesResetFolderBtn) {
+    expensesResetFolderBtn.addEventListener("click", async () => {
+      const r = await fetch("/assistant/api/drive/expenses-folder", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({folderId: null}),
+      });
+      if (r.ok) {
+        const msg = "תיקיית הקבלות אופסה לברירת המחדל (קבלות לפי שנה).";
+        showBanner(msg, false);
+        showPrefsFeedback(msg, false);
+        await loadPreferences();
+      }
+    });
+  }
+
+  if (expensesCreateSheetBtn) {
+    expensesCreateSheetBtn.addEventListener("click", async () => {
+      const origLabel = expensesCreateSheetBtn.textContent;
+      expensesCreateSheetBtn.disabled = true;
+      expensesCreateSheetBtn.textContent = "יוצר גיליון...";
+      showBanner("יוצר גיליון הוצאות חדש ב-TikTak AI Assistant...", false);
+      try {
+        const r = await fetch("/assistant/api/drive/expenses-sheet/create", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        if (r.ok) {
+          const created = await r.json();
+          const okMsg = `הגיליון "${created.name}" נוצר ונבחר כגיליון הוצאות.`;
+          showBanner(okMsg, false);
+          showPrefsFeedback(okMsg, false);
+          await loadPreferences();
+          if (driveFilesListEl) await loadDriveFiles();
+        } else {
+          showBanner("יצירת גיליון ההוצאות נכשלה.", true);
+          showPrefsFeedback("יצירת גיליון ההוצאות נכשלה.", true);
+        }
+      } catch {
+        showBanner("שגיאה ביצירת גיליון ההוצאות.", true);
+        showPrefsFeedback("שגיאה ביצירת גיליון ההוצאות.", true);
+      } finally {
+        expensesCreateSheetBtn.disabled = false;
+        expensesCreateSheetBtn.textContent = origLabel;
+      }
+    });
+  }
+
+  if (expensesPickSheetBtn) {
+    expensesPickSheetBtn.addEventListener("click", () => {
+      openSettingsDrivePicker({
+        btn: expensesPickSheetBtn,
+        buildView: () =>
+          new window.google.picker.DocsView()
+            .setIncludeFolders(false)
+            .setMimeTypes("application/vnd.google-apps.spreadsheet"),
+        onPicked: async (doc) => {
+          const sheetId = doc.id;
+          const attachRes = await fetch("/assistant/api/drive/files/attach", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({fileIds: [sheetId]}),
+          });
+          if (!attachRes.ok) {
+            showBanner("חיבור הגיליון נכשל.", true);
+            showPrefsFeedback("חיבור הגיליון נכשל.", true);
+            return;
+          }
+          const prefRes = await fetch("/assistant/api/preferences", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+              gmailLevel: levelGmail.value,
+              calendarLevel: levelCalendar.value,
+              tasksLevel: levelTasks.value,
+              driveLevel: levelDrive ? levelDrive.value : "act",
+              expensesSheetId: sheetId,
+              voiceEnabled: toggleVoice ? toggleVoice.checked : true,
+              memoryEnabled: toggleMemory ? toggleMemory.checked : true,
+              chatRetentionDays: chatRetentionSelect ?
+                Number(chatRetentionSelect.value) :
+                90,
+              familySharedEnabled: toggleFamily.checked,
+            }),
+          });
+          if (prefRes.ok) {
+            showBanner("גיליון ההוצאות חובר ונבחר.", false);
+            showPrefsFeedback("גיליון ההוצאות חובר ונבחר.", false);
+            await loadPreferences();
+            if (driveFilesListEl) await loadDriveFiles();
+          } else {
+            showBanner("שמירת גיליון ההוצאות נכשלה.", true);
+            showPrefsFeedback("שמירת גיליון ההוצאות נכשלה.", true);
+          }
+        },
+      });
     });
   }
 
@@ -2229,6 +2534,10 @@
         calendarLevel: levelCalendar.value,
         tasksLevel: levelTasks.value,
         driveLevel: levelDrive ? levelDrive.value : "off",
+        expensesSheetId:
+          expensesSheetSelect && expensesSheetSelect.value ?
+            expensesSheetSelect.value :
+            null,
         voiceEnabled: toggleVoice ? toggleVoice.checked : true,
         memoryEnabled: toggleMemory ? toggleMemory.checked : true,
         chatRetentionDays: chatRetentionSelect ?
