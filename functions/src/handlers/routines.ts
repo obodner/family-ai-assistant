@@ -21,6 +21,13 @@ import {
   WorkspaceToolDeps,
 } from "../tools/workspaceTools.js";
 import {logAction} from "../utils/auditLog.js";
+import {
+  buildUsageAuditFields,
+  extractTokenUsage,
+  mergeTokenUsage,
+  TokenUsage,
+} from "../utils/costCalculator.js";
+import {recordMonthlyUsageAndCheckAlerts} from "../utils/budgetTracker.js";
 import {stripAllUrls} from "../utils/promptSafety.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {buildUserMemoryPromptBlock, listUserMemories} from "./memories.js";
@@ -819,11 +826,13 @@ export async function processRoutineRun(
           modelContent: r.candidates?.[0]?.content as
             | {role: string; parts: Array<Record<string, unknown>>}
             | undefined,
+          usage: extractTokenUsage(r.usageMetadata),
         };
       });
 
     let finalRawText = "";
     let taskProposals = 0;
+    let routineUsage: TokenUsage | undefined;
 
     for (let i = 0; i < MAX_ROUTINE_TOOL_ITERS; i++) {
       const res = await runModel({
@@ -833,6 +842,7 @@ export async function processRoutineRun(
         contents,
         tools: restrictedTools,
       });
+      routineUsage = mergeTokenUsage(routineUsage, res.usage);
       const calls = res.functionCalls ?? [];
       if (calls.length === 0) {
         finalRawText = res.text ?? "";
@@ -900,7 +910,14 @@ export async function processRoutineRun(
         userId,
         routineId,
         runKey,
+        model,
         reason: "no_tasks_today",
+        ...buildUsageAuditFields(model, routineUsage),
+      });
+      await recordMonthlyUsageAndCheckAlerts(deps.db, {
+        userId,
+        model,
+        usage: routineUsage,
       });
       return "executed";
     }
@@ -938,7 +955,18 @@ export async function processRoutineRun(
       status: "executed",
       finishedAt: Timestamp.fromMillis(nowMs),
     });
-    logAction("routine.executed", {userId, routineId, runKey});
+    logAction("routine.executed", {
+      userId,
+      routineId,
+      runKey,
+      model,
+      ...buildUsageAuditFields(model, routineUsage),
+    });
+    await recordMonthlyUsageAndCheckAlerts(deps.db, {
+      userId,
+      model,
+      usage: routineUsage,
+    });
     return "executed";
   } catch (err) {
     const nextFailures = (routine.failureCount ?? 0) + 1;

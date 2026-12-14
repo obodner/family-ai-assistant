@@ -70,7 +70,8 @@ export type AuditEvent =
   | "drive.detach_parent_warning"
   | "drive.file_removed"
   | "trace.source_previewed"
-  | "trace.purged_all";
+  | "trace.purged_all"
+  | "budget.threshold_crossed";
 
 export interface AuditMetadata {
   userId?: string;
@@ -97,6 +98,11 @@ export interface AuditMetadata {
   skippedCount?: number;
   operation?: string;
   durationMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  totalTokens?: number;
+  estimatedCostNis?: number;
   grantedScopes?: string[];
   preferences?: {
     gmailEnabled: boolean;

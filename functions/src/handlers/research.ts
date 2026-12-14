@@ -14,6 +14,12 @@ import {
   UserDocumentDoc,
 } from "../types/schema.js";
 import {logAction} from "../utils/auditLog.js";
+import {
+  buildUsageAuditFields,
+  extractTokenUsage,
+  TokenUsage,
+} from "../utils/costCalculator.js";
+import {recordMonthlyUsageAndCheckAlerts} from "../utils/budgetTracker.js";
 import {stripAllUrls} from "../utils/promptSafety.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
@@ -320,7 +326,7 @@ async function defaultGroundedResearch(
   model: string,
   brief: string,
   docType: ResearchDocType
-): Promise<{content: string; sources: ResearchSource[]}> {
+): Promise<{content: string; sources: ResearchSource[]; usage?: TokenUsage}> {
   const ai = new GoogleGenAI({vertexai: true, project: projectId, location});
   const prompt = [
     `Create a well-structured, detailed ${docType} document in the same ` +
@@ -355,6 +361,7 @@ async function defaultGroundedResearch(
   return {
     content: response.text ?? "",
     sources,
+    usage: extractTokenUsage(response.usageMetadata),
   };
 }
 
@@ -388,7 +395,11 @@ export async function processResearchJob(
     const model =
       deps.vertexModel || process.env.VERTEX_MODEL_ID || "gemini-4-hydrogen";
 
-    const raw = deps.runGroundedResearch ?
+    const raw: {
+      content: string;
+      sources: ResearchSource[];
+      usage?: TokenUsage;
+    } = deps.runGroundedResearch ?
       await deps.runGroundedResearch(job.brief, job.docType) :
       await defaultGroundedResearch(
         deps.projectId,
@@ -459,7 +470,14 @@ export async function processResearchJob(
       userId,
       jobId,
       docId,
+      model,
       durationMs: Date.now() - startedAt,
+      ...buildUsageAuditFields(model, raw.usage),
+    });
+    await recordMonthlyUsageAndCheckAlerts(deps.db, {
+      userId,
+      model,
+      usage: raw.usage,
     });
     return docId;
   } catch (err) {

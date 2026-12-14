@@ -7,6 +7,12 @@ import {
   VoiceTranscribeRequestSchema,
 } from "../types/schema.js";
 import {logAction} from "../utils/auditLog.js";
+import {
+  buildUsageAuditFields,
+  extractTokenUsage,
+  TokenUsage,
+} from "../utils/costCalculator.js";
+import {recordMonthlyUsageAndCheckAlerts} from "../utils/budgetTracker.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
   getAllowedOrigins,
@@ -49,7 +55,7 @@ async function defaultTranscribeAudio(
   model: string,
   audioBase64: string,
   mimeType: string
-): Promise<string> {
+): Promise<{text: string; usage?: TokenUsage}> {
   const ai = new GoogleGenAI({vertexai: true, project: projectId, location});
   const response = await ai.models.generateContent({
     model,
@@ -69,7 +75,10 @@ async function defaultTranscribeAudio(
         {}),
     },
   });
-  return (response.text ?? "").trim();
+  return {
+    text: (response.text ?? "").trim(),
+    usage: extractTokenUsage(response.usageMetadata),
+  };
 }
 
 /**
@@ -178,8 +187,8 @@ export async function handleVoiceTranscribe(
       deps.vertexLocation || process.env.VERTEX_LOCATION || "eu";
     const model =
       deps.vertexModel || process.env.VERTEX_MODEL_ID || "gemini-3.8-flash";
-    const transcript = deps.transcribeAudio ?
-      await deps.transcribeAudio(audioBase64, mimeType) :
+    const transcribed = deps.transcribeAudio ?
+      {text: await deps.transcribeAudio(audioBase64, mimeType)} :
       await defaultTranscribeAudio(
         deps.projectId,
         location,
@@ -187,12 +196,20 @@ export async function handleVoiceTranscribe(
         audioBase64,
         mimeType
       );
+    const transcript = transcribed.text;
 
     logAction("voice.transcribed", {
       userId: session.userId,
+      model,
       durationSec,
       byteSize,
       statusCode: 200,
+      ...buildUsageAuditFields(model, transcribed.usage),
+    });
+    await recordMonthlyUsageAndCheckAlerts(deps.db, {
+      userId: session.userId,
+      model,
+      usage: transcribed.usage,
     });
     res.status(200).json({transcript});
   } catch (err) {

@@ -28,6 +28,13 @@ import {listOpenPendingActions} from "./actions.js";
 import {listUserMemories, MemoryItemView} from "./memories.js";
 import {listOpenResearchJobs} from "./research.js";
 import {logAction} from "../utils/auditLog.js";
+import {
+  buildUsageAuditFields,
+  extractTokenUsage,
+  mergeTokenUsage,
+  TokenUsage,
+} from "../utils/costCalculator.js";
+import {recordMonthlyUsageAndCheckAlerts} from "../utils/budgetTracker.js";
 import {formatExpenseCategoriesForPrompt} from "../utils/expenseCategories.js";
 import {ExistingCalendarEvent} from "../utils/scheduleCollision.js";
 import {purgeUserTraces, TraceRecorder} from "./traces.js";
@@ -85,6 +92,7 @@ export interface LlmTurnResult {
   text?: string;
   functionCalls?: Array<{name?: string; args?: unknown}>;
   modelContent?: {role: string; parts: Array<Record<string, unknown>>};
+  usage?: TokenUsage;
 }
 
 export interface WorkerDeps extends WorkspaceToolDeps {
@@ -908,6 +916,7 @@ async function defaultGenerateTurn(
     modelContent: response.candidates?.[0]?.content as
       | {role: string; parts: Array<Record<string, unknown>>}
       | undefined,
+    usage: extractTokenUsage(response.usageMetadata),
   };
 }
 
@@ -1174,6 +1183,7 @@ export async function processAssistantTurn(
       traceRecorder.addSource("attachment", "קובץ מצורף", {isExternal: true});
       traceRecorder.addStep("read", "נקרא קובץ מצורף (מבודד מהוראות).");
     }
+    let turnUsage: TokenUsage | undefined;
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (await isTurnCancelled(deps.db, userId)) {
@@ -1216,6 +1226,7 @@ export async function processAssistantTurn(
         if (!result) {
           throw lastLlmErr ?? new Error("EMPTY_LLM_RESULT");
         }
+        turnUsage = mergeTokenUsage(turnUsage, result.usage);
 
         const calls = result.functionCalls ?? [];
         if (calls.length === 0) {
@@ -1374,6 +1385,13 @@ export async function processAssistantTurn(
       boundTools: boundTools.map((t) => t.name || ""),
       toolCallsCount: taskProposals,
       durationMs: Date.now() - startedAt,
+      ...buildUsageAuditFields(model, turnUsage),
+    });
+
+    await recordMonthlyUsageAndCheckAlerts(deps.db, {
+      userId,
+      model,
+      usage: turnUsage,
     });
 
     return safeReply;

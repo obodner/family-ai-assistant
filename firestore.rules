@@ -132,5 +132,18 @@ service cloud.firestore {
     match /ephemeral_attachments/{attachmentId} {
       allow read, write: if false;
     }
+
+    // Admin KPI monthly NIS counters & soft-budget alerts (Admin SDK only)
+    match /admin_usage_monthly/{month} {
+      allow read, write: if false;
+
+      match /users/{userId} {
+        allow read, write: if false;
+      }
+    }
+
+    match /admin_alerts/{alertId} {
+      allow read, write: if false;
+    }
   }
 }
