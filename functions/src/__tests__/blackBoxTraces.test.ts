@@ -397,4 +397,24 @@ describe("Black Box Transparency & Provenance", () => {
     await purgeUserTraces(db, "userA");
     expect(store.has("users/userA/traces/turn_inj")).toBe(false);
   });
+
+  it("omits undefined sourceId in buildFieldProvenance", () => {
+    const rec = new TraceRecorder(
+      "userA",
+      "turn_no_ext",
+      {
+        gmailEnabled: false,
+        calendarEnabled: false,
+        tasksEnabled: true,
+        tasksLevel: "act",
+        familySharedEnabled: false,
+      }
+    );
+    const prov = rec.buildFieldProvenance("update_task");
+    expect(prov.primarySourceId).toBeUndefined();
+    expect("primarySourceId" in prov).toBe(false);
+    expect("sourceId" in prov.fieldProvenance.title).toBe(false);
+    expect("sourceId" in prov.fieldProvenance.due).toBe(false);
+    expect(prov.fieldProvenance.title.origin).toBe("user_prompt");
+  });
 });

@@ -252,14 +252,17 @@ export class TraceRecorder {
             "מההודעה שלך";
 
     const prov: Record<string, FieldProvenanceEntry> = {};
+    const extSourceIdProp = extSrc?.sourceId ?
+      {sourceId: extSrc.sourceId} :
+      {};
     if (toolName === "create_event" || toolName === "update_event") {
       prov.title = {
-        sourceId: extSrc?.sourceId,
+        ...extSourceIdProp,
         origin: extOrigin,
         labelHe: extLabel,
       };
       prov.time = {
-        sourceId: extSrc?.sourceId,
+        ...extSourceIdProp,
         origin: extOrigin,
         labelHe: extLabel,
       };
@@ -269,18 +272,18 @@ export class TraceRecorder {
       };
     } else if (toolName === "create_task" || toolName === "update_task") {
       prov.title = {
-        sourceId: extSrc?.sourceId,
+        ...extSourceIdProp,
         origin: extOrigin,
         labelHe: extLabel,
       };
       prov.due = {
-        sourceId: extSrc?.sourceId,
+        ...extSourceIdProp,
         origin: extOrigin,
         labelHe: extLabel,
       };
     } else if (toolName === "add_expense_receipt") {
       const receiptOrigin: FieldProvenanceEntry = {
-        sourceId: attSrc?.sourceId,
+        ...(attSrc?.sourceId ? {sourceId: attSrc.sourceId} : {}),
         origin: "external_attachment",
         labelHe: "מהקבלה שצורפה",
       };
@@ -291,7 +294,7 @@ export class TraceRecorder {
     }
     return {
       fieldProvenance: prov,
-      primarySourceId: extSrc?.sourceId,
+      ...(extSrc?.sourceId ? {primarySourceId: extSrc.sourceId} : {}),
     };
   }
 

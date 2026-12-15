@@ -1114,19 +1114,76 @@
     pollTimer = setTimeout(pollStep, 2000);
   }
 
+  const CHAT_CACHE_KEY = "tiktak_chat_cache_v1";
+  const INITIAL_CHAT_LIMIT = 40;
+
+  function readChatCache() {
+    try {
+      const raw = localStorage.getItem(CHAT_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed?.messages) ? parsed.messages : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function writeChatCache(msgs) {
+    try {
+      localStorage.setItem(
+        CHAT_CACHE_KEY,
+        JSON.stringify({
+          messages: (msgs || []).slice(-INITIAL_CHAT_LIMIT),
+          ts: Date.now(),
+        })
+      );
+    } catch (_err) {
+      // Ignore storage quota / private mode errors
+    }
+  }
+
+  function clearChatCache() {
+    try {
+      localStorage.removeItem(CHAT_CACHE_KEY);
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  function hydrateFromChatCache() {
+    if (pendingToken) return;
+    const cached = readChatCache();
+    if (!cached || cached.length === 0) return;
+    appShell.classList.remove("hidden");
+    unauthCard.classList.add("hidden");
+    renderMessages(cached);
+    lastServerTimestampMs = cached.reduce(
+      (max, m) => Math.max(max, m.timestampMs || 0),
+      0
+    );
+  }
+
   async function loadChatHistory() {
     if (historyLoadInFlight) {
       return historyLoadInFlight;
     }
     historyLoadInFlight = (async () => {
       try {
-        const res = await fetch("/assistant/api/chat", {
-          credentials: "same-origin",
-          cache: "no-store",
-        });
+        const res = await fetch(
+          `/assistant/api/chat?limit=${INITIAL_CHAT_LIMIT}`,
+          {
+            credentials: "same-origin",
+            cache: "no-store",
+          }
+        );
+        if (res.status === 401) {
+          clearChatCache();
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           const msgs = data.messages || [];
+          writeChatCache(msgs);
           renderMessages(msgs);
           lastServerTimestampMs = msgs.reduce(
             (max, m) => Math.max(max, m.timestampMs || 0),
@@ -1166,7 +1223,7 @@
           body: JSON.stringify({idToken: resp.credential}),
         });
         if (r.ok) {
-          await loadPreferences();
+          await Promise.all([loadPreferences(), loadChatHistory()]);
         } else {
           showBanner("המייל שלך אינו מאושר מראש במערכת.", true);
         }
@@ -1213,6 +1270,8 @@
     });
 
     if (res.status === 401) {
+      clearChatCache();
+      renderMessages([]);
       appShell.classList.add("hidden");
       if (pendingToken) {
         magicLinkCard.classList.remove("hidden");
@@ -1358,8 +1417,6 @@
       (gl.tasks === "act" && levelTasks.value !== "act") ||
       (gl.drive === "act" && levelDrive && levelDrive.value === "off");
     reduceBtn.classList.toggle("hidden", !hasExcessScope);
-
-    await loadChatHistory();
   }
 
   async function loadDriveFiles() {
@@ -1967,6 +2024,7 @@
         credentials: "same-origin",
       });
       if (r.ok) {
+        clearChatCache();
         renderMessages([]);
         showPrefsFeedback("היסטוריית הצ׳אט נוקתה.", false);
       } else {
@@ -2816,6 +2874,8 @@
       method: "POST",
       credentials: "same-origin",
     });
+    clearChatCache();
+    renderMessages([]);
     appShell.classList.add("hidden");
     unauthCard.classList.remove("hidden");
     showBanner("התנתקת מהמערכת.", false);
@@ -2827,6 +2887,8 @@
       credentials: "same-origin",
     });
     if (res.ok) {
+      clearChatCache();
+      renderMessages([]);
       appShell.classList.add("hidden");
       unauthCard.classList.remove("hidden");
       showBanner("נותקת מכל המכשירים.", false);
@@ -2857,5 +2919,28 @@
     showBanner("חשבון Google חובר בהצלחה!", false);
     history.replaceState(null, "", window.location.pathname);
   }
-  loadPreferences();
+  const splashEl = document.getElementById("app-splash");
+  if (splashEl) {
+    let dismissed = false;
+    const dismissSplash = () => {
+      if (dismissed) return;
+      dismissed = true;
+      splashEl.classList.add("fade-out");
+      setTimeout(() => splashEl.remove(), 380);
+    };
+    const splashVideo = document.getElementById("splash-video");
+    if (splashVideo) {
+      splashVideo.addEventListener("ended", dismissSplash, {once: true});
+      splashVideo.addEventListener("error", dismissSplash, {once: true});
+      const playPromise = splashVideo.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(dismissSplash);
+      }
+    }
+    splashEl.addEventListener("click", dismissSplash, {once: true});
+    setTimeout(dismissSplash, 5000);
+  }
+
+  hydrateFromChatCache();
+  Promise.all([loadPreferences(), loadChatHistory()]);
 })();

@@ -9,17 +9,37 @@
   <link rel="icon" href="/logo.png" type="image/png" />
   <link rel="apple-touch-icon" href="/logo.png" />
   <title>העוזר האישי</title>
-  <link rel="stylesheet" href="/styles.css?v=43" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Playpen+Sans+Hebrew:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css?v=49" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://apis.google.com/js/api.js" async defer></script>
 </head>
 <body>
+  <div id="app-splash" class="app-splash" aria-hidden="true">
+    <video
+      id="splash-video"
+      class="splash-video"
+      src="/TikTak_robot.mp4"
+      autoplay
+      muted
+      playsinline
+      preload="auto"
+    ></video>
+  </div>
   <main class="container">
     <header class="header brand-header">
       <img src="/logo.png" alt="TikTak" class="brand-logo" />
       <div>
         <h1 id="page-title">העוזר האישי</h1>
-        <p class="subtitle">צ׳אט פרטי, התראות והרשאות Google</p>
+        <p class="subtitle">
+          צ׳אט פרטי, התראות והרשאות
+          <span class="google-word" dir="ltr"><span class="g-blue">G</span><span class="g-red">o</span><span class="g-yellow">o</span><span class="g-blue">g</span><span class="g-green">l</span><span class="g-red">e</span></span>
+        </p>
       </div>
     </header>
 
@@ -397,6 +417,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=43" defer></script>
+  <script src="/app.js?v=47" defer></script>
 </body>
 </html>

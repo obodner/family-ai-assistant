@@ -543,6 +543,10 @@ export async function handleChatHistoryGet(
 
   const sinceRaw = typeof req.query?.since === "string" ? req.query.since : "";
   const sinceMs = /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : 0;
+  const limitRaw = typeof req.query?.limit === "string" ? req.query.limit : "";
+  const limitCount = /^\d+$/.test(limitRaw) ?
+    Math.max(1, Math.min(200, Number(limitRaw))) :
+    0;
   const rawMessages = data.messages ?? [];
   const retained = pruneMessagesByRetention(rawMessages, retentionDays, nowMs);
   if (retained.length !== rawMessages.length) {
@@ -557,8 +561,11 @@ export async function handleChatHistoryGet(
   const filtered = sinceMs > 0 ?
     retained.filter((m) => m.timestamp.toMillis() > sinceMs) :
     retained;
+  const hasMore =
+    sinceMs === 0 && limitCount > 0 && filtered.length > limitCount;
+  const sliced = hasMore ? filtered.slice(-limitCount) : filtered;
 
-  const messages = filtered.map((m) => ({
+  const messages = sliced.map((m) => ({
     role: m.role,
     content: m.content,
     kind: m.kind ?? "chat",
@@ -566,7 +573,12 @@ export async function handleChatHistoryGet(
     ...(m.traceId ? {traceId: m.traceId} : {}),
     ...(m.sourceSummary ? {sourceSummary: m.sourceSummary} : {}),
   }));
-  res.status(200).json({messages, pendingActions, pendingResearchJobs});
+  res.status(200).json({
+    messages,
+    hasMore,
+    pendingActions,
+    pendingResearchJobs,
+  });
 }
 
 /**
@@ -1252,21 +1264,32 @@ export async function processAssistantTurn(
           calls.map(async (call) => {
             taskProposals++;
             const toolName = call.name || "";
-            const toolOutput = await executeWorkspaceTool(
-              {
-                ...deps,
-                blockRoutineCreation: blockRoutines,
-                requireWriteApproval,
-                attachmentId: payload.attachmentId,
-                attachmentMimeType: attData?.mimeType,
-                pendingTurnEvents,
-                traceRecorder,
-              },
-              userId,
-              toolName,
-              call.args
-            );
-            return {toolName, toolOutput};
+            try {
+              const toolOutput = await executeWorkspaceTool(
+                {
+                  ...deps,
+                  blockRoutineCreation: blockRoutines,
+                  requireWriteApproval,
+                  attachmentId: payload.attachmentId,
+                  attachmentMimeType: attData?.mimeType,
+                  pendingTurnEvents,
+                  traceRecorder,
+                },
+                userId,
+                toolName,
+                call.args
+              );
+              return {toolName, toolOutput};
+            } catch (toolErr) {
+              logger.error("executeWorkspaceTool failed", {
+                toolName,
+                ...sanitizeError(toolErr),
+              });
+              return {
+                toolName,
+                toolOutput: JSON.stringify({error: "TOOL_EXECUTION_FAILED"}),
+              };
+            }
           })
         );
         const responseParts: Array<Record<string, unknown>> = [];
