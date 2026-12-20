@@ -31,6 +31,8 @@ export type AuditEvent =
   | "tool.executed"
   | "tool.blocked"
   | "tool.error"
+  | "calendar.invites.sent"
+  | "calendar.invites.rate_limited"
   | "action.proposed"
   | "action.approved"
   | "action.rejected"

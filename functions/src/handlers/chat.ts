@@ -107,6 +107,49 @@ export interface WorkerDeps extends WorkspaceToolDeps {
   ) => Promise<void>;
 }
 
+interface ActiveAttachmentRef {
+  id: string;
+  mimeType: string;
+  expiresAt: Timestamp;
+}
+
+/**
+ * Deletes an ephemeral attachment and its chunks unless held for approval.
+ *
+ * @param {Firestore} db Firestore instance.
+ * @param {string} attachmentId Attachment document ID.
+ * @return {Promise<void>}
+ */
+async function deleteEphemeralAttachment(
+  db: Firestore,
+  attachmentId: string
+): Promise<void> {
+  const attRef = db.collection("ephemeral_attachments").doc(attachmentId);
+  const attSnap = await attRef.get().catch(() => null);
+  if (!attSnap?.exists) return;
+  const attData = attSnap.data() as EphemeralAttachmentDoc;
+  if (attData.heldForPendingAction) return;
+  const chunkCount = attData.chunkCount ?? 0;
+  const deletions: Promise<unknown>[] = [];
+  for (let i = 0; i < chunkCount; i++) {
+    deletions.push(
+      attRef
+        .collection("chunks")
+        .doc(String(i))
+        .delete()
+        .catch(() => undefined)
+    );
+  }
+  deletions.push(
+    attRef
+      .delete()
+      .catch((err) =>
+        logger.warn("Failed deleting ephemeral attachment", sanitizeError(err))
+      )
+  );
+  await Promise.all(deletions);
+}
+
 /**
  * POST /assistant/api/chat
  * Authenticated PWA chat endpoint: verifies __session, Origin, rate limit,
@@ -244,12 +287,30 @@ export async function handleChatPost(
     return;
   }
 
+  // Load active session so we can clean up or reuse an active attachment
+  const sessionRef = deps.db
+    .collection("users")
+    .doc(session.userId)
+    .collection("sessions")
+    .doc("active");
+  const sSnap = await sessionRef.get();
+  const prevActive = sSnap.exists ?
+    (sSnap.data()?.activeAttachment as ActiveAttachmentRef | undefined) :
+    undefined;
+
   let attachmentId: string | undefined;
+  let nextActiveAttachment: ActiveAttachmentRef | null | undefined;
   if (attachment) {
+    if (prevActive?.id) {
+      await deleteEphemeralAttachment(deps.db, prevActive.id).catch(
+        () => undefined
+      );
+    }
     attachmentId = crypto.randomUUID();
     const attRef = deps.db
       .collection("ephemeral_attachments")
       .doc(attachmentId);
+    const expiresAt = Timestamp.fromMillis(nowMs + EPHEMERAL_ATTACHMENT_TTL_MS);
     const b64 = attachment.dataBase64;
     if (b64.length <= ATTACHMENT_CHUNK_CHARS) {
       const attDoc: EphemeralAttachmentDoc = {
@@ -258,7 +319,7 @@ export async function handleChatPost(
         dataBase64: b64,
         byteSize: attachmentBytes,
         createdAt: Timestamp.fromMillis(nowMs),
-        expiresAt: Timestamp.fromMillis(nowMs + EPHEMERAL_ATTACHMENT_TTL_MS),
+        expiresAt,
       };
       await attRef.set(attDoc);
     } else {
@@ -273,7 +334,7 @@ export async function handleChatPost(
         chunkCount: chunks.length,
         byteSize: attachmentBytes,
         createdAt: Timestamp.fromMillis(nowMs),
-        expiresAt: Timestamp.fromMillis(nowMs + EPHEMERAL_ATTACHMENT_TTL_MS),
+        expiresAt,
       };
       await attRef.set(attDoc);
       await Promise.all(
@@ -282,6 +343,33 @@ export async function handleChatPost(
         )
       );
     }
+    nextActiveAttachment = {
+      id: attachmentId,
+      mimeType: attachment.mimeType,
+      expiresAt,
+    };
+  } else if (prevActive?.id && prevActive.expiresAt) {
+    if (prevActive.expiresAt.toMillis() > nowMs) {
+      attachmentId = prevActive.id;
+      const extended = Timestamp.fromMillis(
+        nowMs + EPHEMERAL_ATTACHMENT_TTL_MS
+      );
+      nextActiveAttachment = {
+        id: prevActive.id,
+        mimeType: prevActive.mimeType,
+        expiresAt: extended,
+      };
+      await deps.db
+        .collection("ephemeral_attachments")
+        .doc(prevActive.id)
+        .set({expiresAt: extended}, {merge: true})
+        .catch(() => undefined);
+    } else {
+      await deleteEphemeralAttachment(deps.db, prevActive.id).catch(
+        () => undefined
+      );
+      nextActiveAttachment = null;
+    }
   }
 
   const savedUserText = attachment ?
@@ -289,12 +377,6 @@ export async function handleChatPost(
     text;
 
   // Persist user message immediately so page refreshes never lose it
-  const sessionRef = deps.db
-    .collection("users")
-    .doc(session.userId)
-    .collection("sessions")
-    .doc("active");
-  const sSnap = await sessionRef.get();
   const existing = sSnap.exists ?
     ((sSnap.data()?.messages as SessionMessage[] | undefined) ?? []) :
     [];
@@ -308,6 +390,9 @@ export async function handleChatPost(
       messages: [...existing, userMsg].slice(-MAX_STORED_MESSAGES),
       lastActiveAt: Timestamp.fromMillis(nowMs),
       expiresAt: Timestamp.fromMillis(nowMs + SESSION_HISTORY_TTL_MS),
+      ...(nextActiveAttachment !== undefined ?
+        {activeAttachment: nextActiveAttachment} :
+        {}),
     },
     {merge: true}
   );
@@ -466,18 +551,28 @@ export async function handleChatClear(
   }
 
   const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
-  await deps.db
+  const sessionRef = deps.db
     .collection("users")
     .doc(session.userId)
     .collection("sessions")
-    .doc("active")
-    .set(
-      {
-        messages: [],
-        lastActiveAt: Timestamp.fromMillis(nowMs),
-      },
-      {merge: true}
+    .doc("active");
+  const sSnap = await sessionRef.get();
+  const activeAtt = sSnap.exists ?
+    (sSnap.data()?.activeAttachment as ActiveAttachmentRef | undefined) :
+    undefined;
+  if (activeAtt?.id) {
+    await deleteEphemeralAttachment(deps.db, activeAtt.id).catch(
+      () => undefined
     );
+  }
+  await sessionRef.set(
+    {
+      messages: [],
+      activeAttachment: null,
+      lastActiveAt: Timestamp.fromMillis(nowMs),
+    },
+    {merge: true}
+  );
   await purgeUserTraces(deps.db, session.userId);
   logAction("chat.cleared", {userId: session.userId});
   res.status(200).json({status: "cleared"});
@@ -752,6 +847,10 @@ function buildSystemInstruction(
       "time overlap, insufficient travel time, all-day event, unusual " +
       "hour, or similar open task, and tell them they can approve via " +
       "the confirmation card or ask for a different time.",
+    "- Calendar Guests (attendees): When the user asks to invite guests " +
+      "to a meeting, pass their email addresses in attendees (up to 5). " +
+      "Events with attendees always require user confirmation via the " +
+      "approval card before invitations are sent.",
     "- When you compute or propose a date or time, state the weekday, " +
       "date, and time in your reply so the user can catch a mistake.",
     "- Research (propose_research_job): for deep research or multi-day " +
@@ -902,6 +1001,7 @@ async function defaultGenerateTurn(
     vertexai: true,
     project: projectId,
     location: input.location,
+    httpOptions: {timeout: 45_000},
   });
 
   const response = await ai.models.generateContent({
@@ -1085,8 +1185,16 @@ export async function processAssistantTurn(
     const attData = attSnap && attSnap.exists ?
       (attSnap.data() as EphemeralAttachmentDoc) :
       null;
-    let attachmentBase64 = attData?.dataBase64 ?? "";
-    if (attData && attDocRef && attData.chunkCount && attData.chunkCount > 0) {
+    const attNotExpired =
+      attData &&
+      (!attData.expiresAt || attData.expiresAt.toMillis() > nowMs);
+    let attachmentBase64 = attNotExpired ? (attData.dataBase64 ?? "") : "";
+    if (
+      attNotExpired &&
+      attDocRef &&
+      attData.chunkCount &&
+      attData.chunkCount > 0
+    ) {
       attachmentChunkCount = attData.chunkCount;
       const chunkSnaps = await Promise.all(
         Array.from({length: attData.chunkCount}, (_, idx) =>
@@ -1098,7 +1206,7 @@ export async function processAssistantTurn(
         .join("");
     }
     const attachmentParts =
-      attData && attData.userId === userId && attachmentBase64 ?
+      attNotExpired && attData.userId === userId && attachmentBase64 ?
         await buildAttachmentParts(attData.mimeType, attachmentBase64) :
         [];
 
@@ -1195,9 +1303,13 @@ export async function processAssistantTurn(
       traceRecorder.addSource("attachment", "קובץ מצורף", {isExternal: true});
       traceRecorder.addStep("read", "נקרא קובץ מצורף (מבודד מהוראות).");
     }
+    let llmTotalMs = 0;
+    let toolTotalMs = 0;
+    let llmIterations = 0;
     let turnUsage: TokenUsage | undefined;
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
+        llmIterations = iter + 1;
         if (await isTurnCancelled(deps.db, userId)) {
           return "";
         }
@@ -1210,6 +1322,7 @@ export async function processAssistantTurn(
               "global" :
               location;
           try {
+            const llmStart = Date.now();
             result = await runModel({
               model,
               location: tryLoc,
@@ -1217,13 +1330,19 @@ export async function processAssistantTurn(
               contents,
               tools: boundTools,
             });
+            llmTotalMs += Date.now() - llmStart;
             lastLlmErr = undefined;
             break;
           } catch (llmErr) {
             lastLlmErr = llmErr;
             const status = (llmErr as {status?: number}).status;
+            const errName = (llmErr as {name?: string}).name ?? "";
+            const errMsg = (llmErr as {message?: string}).message ?? "";
+            const isTimeout =
+              errName === "AbortError" ||
+              errMsg.toLowerCase().includes("timeout");
             if (
-              (status === 429 || status === 503) &&
+              (status === 429 || status === 503 || isTimeout) &&
               attempt < backoffMs.length
             ) {
               const jitter = Math.floor(Math.random() * 500);
@@ -1260,6 +1379,7 @@ export async function processAssistantTurn(
 
         const blockRoutines = readExternalData;
         const requireWriteApproval = readUntrustedThirdParty;
+        const toolStart = Date.now();
         const toolResults = await Promise.all(
           calls.map(async (call) => {
             taskProposals++;
@@ -1308,6 +1428,7 @@ export async function processAssistantTurn(
           });
         }
         contents.push({role: "user", parts: responseParts});
+        toolTotalMs += Date.now() - toolStart;
       }
     } catch (turnErr) {
       logger.error("processAssistantTurn model/tool error", sanitizeError(
@@ -1335,11 +1456,12 @@ export async function processAssistantTurn(
       };
     }
 
+    const completedMs = deps.nowMs ? deps.nowMs() : Date.now();
     const modelMsg: SessionMessage = {
       role: "model",
       content: safeReply,
       ...traceMetaForMsg,
-      timestamp: Timestamp.fromMillis(nowMs),
+      timestamp: Timestamp.fromMillis(completedMs),
     };
 
     const toAppend: SessionMessage[] = alreadySavedUserMsg ?
@@ -1402,6 +1524,13 @@ export async function processAssistantTurn(
       }
     }
 
+    logger.info("llm.turn.timing", {
+      userId,
+      llmTotalMs,
+      toolTotalMs,
+      llmIterations,
+      toolCallsCount: taskProposals,
+    });
     logAction("llm.turn.completed", {
       userId,
       model,
@@ -1419,48 +1548,18 @@ export async function processAssistantTurn(
 
     return safeReply;
   } finally {
-    const cleanupPromises: Promise<unknown>[] = [
-      deps.db
-        .collection("users")
-        .doc(userId)
-        .collection("locks")
-        .doc("turn")
-        .delete()
-        .catch((err) =>
-          logger.warn("Failed releasing turn lock", sanitizeError(err))
-        ),
-    ];
-    if (payload.attachmentId) {
-      const attRef = deps.db
-        .collection("ephemeral_attachments")
-        .doc(payload.attachmentId);
-      const latestAttSnap = await attRef.get().catch(() => null);
-      const latestAttData = latestAttSnap?.exists ?
-        (latestAttSnap.data() as EphemeralAttachmentDoc) :
-        null;
-      if (!latestAttData?.heldForPendingAction) {
-        for (let i = 0; i < attachmentChunkCount; i++) {
-          cleanupPromises.push(
-            attRef
-              .collection("chunks")
-              .doc(String(i))
-              .delete()
-              .catch(() => undefined)
-          );
-        }
-        cleanupPromises.push(
-          attRef
-            .delete()
-            .catch((err) =>
-              logger.warn(
-                "Failed deleting ephemeral attachment",
-                sanitizeError(err)
-              )
-            )
-        );
-      }
-    }
-    await Promise.all(cleanupPromises);
+    // Ephemeral attachments stay available until their 15-min sliding TTL
+    // expires, a new file is uploaded, or the user clears the chat.
+    await deps.db
+      .collection("users")
+      .doc(userId)
+      .collection("locks")
+      .doc("turn")
+      .delete()
+      .catch((err) =>
+        logger.warn("Failed releasing turn lock", sanitizeError(err))
+      );
+    void attachmentChunkCount;
   }
 }
 

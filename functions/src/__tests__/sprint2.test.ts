@@ -710,6 +710,19 @@ describe("Sprint 2: PWA Chat API, eu Vertex Worker & Session Lifecycle", () => {
       const serialized = JSON.stringify(capturedContents);
       expect(serialized).toContain("external_untrusted_data");
       expect(serialized).toContain("BLOCKED_AFTER_EXTERNAL_DATA");
+      // Attachment stays alive for 15-min follow-up questions
+      expect(store.has(`ephemeral_attachments/${attId}`)).toBe(true);
+      // Clearing chat immediately removes the active attachment
+      const clearRes = createMockRes();
+      await handleChatClear(
+        createMockReq({
+          method: "DELETE",
+          headers: {Origin: PORTAL_ORIGIN, Cookie: `__session=${rawSession}`},
+        }),
+        clearRes as unknown as Response,
+        chatDeps
+      );
+      expect(clearRes.statusCode).toBe(200);
       expect(store.has(`ephemeral_attachments/${attId}`)).toBe(false);
     });
 

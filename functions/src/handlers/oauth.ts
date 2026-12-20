@@ -180,14 +180,14 @@ export async function handleOAuthStart(
   let requestedScopes: string[] = [...OAUTH_REQUEST_SCOPES];
   let includeGranted = false;
 
-  if (upgrade === "calendar_act") {
-    requestedScopes = ["https://www.googleapis.com/auth/calendar.events"];
-    includeGranted = true;
-  } else if (upgrade === "tasks_act") {
-    requestedScopes = ["https://www.googleapis.com/auth/tasks"];
-    includeGranted = true;
-  } else if (upgrade === "drive_file") {
-    requestedScopes = [DRIVE_FILE_SCOPE];
+  const UPGRADE_SCOPES: Record<string, string> = {
+    calendar_act: "https://www.googleapis.com/auth/calendar.events",
+    tasks_act: "https://www.googleapis.com/auth/tasks",
+    drive_file: DRIVE_FILE_SCOPE,
+  };
+
+  if (Object.prototype.hasOwnProperty.call(UPGRADE_SCOPES, upgrade)) {
+    requestedScopes = [...OAUTH_IDENTITY_SCOPES, UPGRADE_SCOPES[upgrade]];
     includeGranted = true;
   } else if (reduceMode) {
     const prefSnap = await deps.db
@@ -566,16 +566,16 @@ export async function disconnectUserGoogleAccount(
       batch.delete(docSnap.ref);
     }
     await batch.commit();
-  }
 
-  // Purge session history and Black Box traces on disconnect / removal
-  await purgeUserTraces(deps.db, userId);
-  await deps.db
-    .collection("users")
-    .doc(userId)
-    .collection("sessions")
-    .doc("active")
-    .delete();
+    // Purge session history and Black Box traces only on full removal
+    await purgeUserTraces(deps.db, userId);
+    await deps.db
+      .collection("users")
+      .doc(userId)
+      .collection("sessions")
+      .doc("active")
+      .delete();
+  }
 
   logAction("oauth.disconnected", {userId});
 }

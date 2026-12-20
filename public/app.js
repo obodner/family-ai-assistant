@@ -682,6 +682,9 @@
       lines.push(`תאריך יעד: ${due.dateStr}, ${due.timeStr}`);
     }
     if (p.location) lines.push(`מיקום: ${p.location}`);
+    if (Array.isArray(p.attendees) && p.attendees.length > 0) {
+      lines.push(`מוזמנים: ${p.attendees.join(", ")}`);
+    }
     if (p.notes) lines.push(`הערות: ${p.notes}`);
     if (act.toolName === "save_memory" && p.text) {
       lines.push(`לשמור בזיכרון: ${p.text}`);
@@ -1012,6 +1015,24 @@
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   }
 
+  function removeVoiceTranscribingBubble() {
+    const el = document.getElementById("voice-transcribing-bubble");
+    if (el) el.remove();
+  }
+
+  function showVoiceTranscribingBubble(durationSec) {
+    removeVoiceTranscribingBubble();
+    const bubble = document.createElement("div");
+    bubble.id = "voice-transcribing-bubble";
+    bubble.className = "msg-bubble user voice-transcribing-bubble";
+    bubble.setAttribute("aria-label", "מתמלל הודעה קולית");
+    const mins = Math.floor(durationSec / 60);
+    const secs = String(durationSec % 60).padStart(2, "0");
+    bubble.textContent = `🎤 מתמלל הודעה קולית... (${mins}:${secs})`;
+    chatMessagesEl.appendChild(bubble);
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  }
+
   function removeAssistantWorkingBubble() {
     isAssistantWorking = false;
     updateComposerState();
@@ -1103,7 +1124,7 @@
         if (err && err.name === "AbortError") return;
       }
       if (gen !== pollGeneration) return;
-      if (attempts >= 90) {
+      if (attempts >= 150) {
         stopReplyPolling();
         showBanner("לא התקבלה תשובה מהעוזר בזמן. נסה/י לשלוח שוב.", true);
         return;
@@ -2355,12 +2376,22 @@
         const audioBase64 = btoa(bin);
 
         micBtn.disabled = true;
-        const r = await fetch("/assistant/api/voice/transcribe", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({audioBase64, mimeType, durationSec}),
-        });
+        showVoiceTranscribingBubble(durationSec);
+        let r;
+        try {
+          r = await fetch("/assistant/api/voice/transcribe", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({audioBase64, mimeType, durationSec}),
+          });
+        } catch (_err) {
+          removeVoiceTranscribingBubble();
+          micBtn.disabled = false;
+          showBanner("התמלול נכשל. נסה שוב.", true);
+          return;
+        }
+        removeVoiceTranscribingBubble();
         micBtn.disabled = false;
 
         if (r.ok) {

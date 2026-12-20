@@ -445,6 +445,22 @@ body {
   color: var(--muted);
 }
 
+.voice-transcribing-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  animation: voiceBlink 1.1s infinite ease-in-out;
+}
+
+@keyframes voiceBlink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
 .chat-search-btn {
   position: absolute;
   top: 10px;

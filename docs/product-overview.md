@@ -1,7 +1,7 @@
 # TikTak AI Assistant — Product Overview
 
 **URL:** `https://assistant.mytiktak.com` (PWA) · **Platform:** GCP + Firebase + Vertex AI (Zero Data Retention)  
-**Last Updated:** 2026-12-11
+**Last Updated:** 2026-12-16
 
 ---
 
@@ -9,30 +9,33 @@
 
 **TikTak AI Assistant** is a private, Hebrew-RTL, mobile-first AI assistant designed for individuals and families. Its core philosophy is **chat-first productivity with zero-trust privacy**:
 
-- **Chat-First:** Users manage their day—checking emails, scheduling events, tracking tasks, creating/updating Google Sheets & Docs, researching trips, and running morning routines—through natural Hebrew conversation rather than complex forms.
-- **Strict Tenant Isolation:** Every family member has their own private account (`users/{userId}`), encrypted Google OAuth tokens, personal memories, and dedicated Google Drive workspace. Cross-member access is strictly forbidden unless explicitly opted into `family_shared/{familyId}`.
+- **Chat-First:** Users manage their day—checking emails, scheduling events, tracking tasks, capturing expense receipts, creating/updating Google Sheets & Docs, researching trips, and running morning routines—through natural Hebrew conversation rather than complex forms.
+- **Strict Tenant Isolation:** Every family member has their own private account (`users/{userId}`), encrypted Google OAuth tokens, personal memories, Black Box traces, and dedicated Google Drive workspace. Cross-member access is strictly forbidden unless explicitly opted into `family_shared/{familyId}`.
 - **Least-Privilege Google Access:** Every Google integration is opt-in, individually toggleable (`off` / `read` / `act`), and scoped to the narrowest possible OAuth permission—Gmail is strictly read-only, and Google Drive is strictly limited to `drive.file` (only files created by the assistant or explicitly selected via Google Picker).
-- **Human-in-the-Loop Safety:** External writes and sensitive mutations present a clear preview card in chat (`pending_actions`) and execute only after explicit user approval (**אשר ובצע**).
+- **Human-in-the-Loop & Verifiable Transparency:** External writes and sensitive mutations present a clear preview card in chat (`pending_actions`) with per-field source provenance and execute only after explicit user approval (**אשר ובצע**). Every reply includes **"הקופסה השחורה" (The Black Box)** showing deterministic code facts vs. unverified model explanations.
 
 ---
 
 ## 2. User Experience (PWA Tabs)
 
-The Progressive Web App is organized into three focused, mobile-first tabs:
+The Progressive Web App uses **Playpen Sans Hebrew** typography, an animated robot launch splash (`TikTak_robot.mp4`), and fast startup (instant `localStorage` chat cache + parallelized API loading + tail-limited history) across three focused, mobile-first tabs:
 
 ### ✨ צ׳אט (Chat — Primary Workspace)
 - **WhatsApp-Style Composer:** Dynamic input bar with **🎤 Voice Recording** (in-app speech-to-text transcription), **📷 Camera**, and **📎 Attachment Menu** (Camera, Gallery, Document).
-- **Ephemeral Multimodal Attachments:** Ask questions about photos, PDFs, `.docx`/`.doc`, `.txt`, `.csv`, and `.md` files—processed strictly in memory and deleted immediately after the turn (zero permanent storage).
-- **Inline Confirmation Cards:** Preview, approve, edit, or reject proposed actions (Drive file creates/edits, Calendar updates, personal memories, deep research jobs) directly inside the chat thread.
-- **History & Notifications:** Full-text chat search, configurable auto-retention (`7` / `30` / `90` days or unlimited), and Web Push notifications for background research & scheduled routines.
+- **Ephemeral Multimodal Attachments & Receipt Capture:** Ask questions about photos, PDFs, `.docx`/`.doc`, `.txt`, `.csv`, and `.md` files—processed in memory and deleted immediately after the turn—or snap/upload a receipt to file it to Drive and log the expense row in Google Sheets.
+- **Inline Confirmation Cards:** Preview, approve, edit, or reject proposed actions (Drive file creates/edits, receipt expenses, Calendar/Task updates, personal memories, deep research jobs) directly inside the chat thread, complete with scheduling-collision/duplicate warnings and per-field provenance tags.
+- **הקופסה השחורה (Black Box Transparency):** Compact source pills beneath every assistant reply (`נעזרתי ב: ...`) that expand into an **"איך הגעתי לזה"** drawer separating deterministic **Code Facts** (tools run, external sources read, Injection Radar, Outbound Log, Negative Transparency) from **Model Explanations**, plus on-demand live source previews.
+- **History & Notifications:** Full-text chat search, configurable auto-retention (`0` / `7` / `30` / `90` days), and Web Push notifications for background research & scheduled routines.
 
 ### 📁 מסמכים (Docs — External & Internal Knowledge)
+- **גיליון הוצאות ותיקיית קבלות (Expenses & Receipts):** Quick access to the user's configured Expenses Google Sheet and yearly receipts folder in Drive.
 - **קבצי Google Drive (Dedicated Workspace):** Manages files inside the user's isolated **`TikTak AI Assistant`** folder in Google Drive. Supports attaching existing Google Sheets, Docs, and Slides via native **Google Picker**, opening files directly in Google (`פתח ב-Google ↗`), and revoking access without deleting the original file.
 - **מסמכי מחקר ושמורים (Saved Research & Trip Plans):** Markdown documents generated by Deep Research or saved from chat, with an in-app viewer, inline editor, copy/download, and branded print/PDF export.
 
 ### ⚙️ הגדרות (Settings — Privacy & Control Center)
-- **Google Account & OAuth:** Connect, incrementally upgrade scopes, reduce excess scopes, or disconnect (revoking tokens & sessions).
-- **Per-Tool Permission Levels:** Independent controls for Gmail, Calendar, Tasks, Drive, Voice, Personal Memory, and Family Shared Space.
+- **Google Account & OAuth:** Connect, incrementally upgrade scopes, reduce excess scopes, or disconnect (revoking tokens, sessions, and Black Box traces).
+- **Per-Tool Permission Levels:** Independent controls for Gmail, Calendar, Tasks, Drive, Voice, Personal Memory, Black Box Transparency (`blackBoxEnabled`), and Family Shared Space.
+- **Receipt & Expense Configuration (when `driveLevel === "act"`):** Create or pick an Expenses Google Sheet and choose/reset the Google Drive receipts folder.
 - **Personal Memory (`זיכרון אישי`):** View, add, edit, or purge explicit user-curated facts used to personalize chat and routines.
 - **Scheduled Routines (`רוטינות מתוזמנות`):** Manage automated read-only daily/weekly briefings (e.g., morning schedule + news + weather) delivered via chat and Push notification.
 
@@ -44,11 +47,12 @@ The Progressive Web App is organized into three focused, mobile-first tabs:
 |---|---|---|---|---|
 | **Gmail** | `search_gmail`, `read_gmail_thread` | `gmailLevel`: `read` | `gmail.readonly` (strictly read-only) | Read-only |
 | **Calendar** | `list_calendar_events` | `calendarLevel`: `read` / `act` | `calendar.readonly` or `calendar.events` | Read-only |
-| **Calendar (Write)** | `create_event`, `propose_update_event` | `calendarLevel`: `act` | `calendar.events` | `propose_update_event` always confirmed; `create_event` confirmed if untrusted external data was read in turn |
+| **Calendar (Write)** | `create_event`, `propose_update_event` | `calendarLevel`: `act` | `calendar.events` | `propose_update_event` always confirmed; `create_event` confirmed on scheduling/travel-time collisions or if untrusted external data was read |
 | **Tasks** | `list_tasks` | `tasksLevel`: `read` / `act` | `tasks.readonly` or `tasks` | Read-only |
-| **Tasks (Write)** | `create_task`, `complete_task` | `tasksLevel`: `act` | `tasks` | Confirmed if untrusted external data was read in turn |
+| **Tasks (Write)** | `create_task`, `complete_task`, `propose_update_task` | `tasksLevel`: `act` | `tasks` | `propose_update_task` always confirmed; `create_task` / `complete_task` confirmed on duplicate tasks or if untrusted external data was read |
 | **Drive Workspace (Read)** | `list_drive_files`, `read_drive_file` | `driveLevel`: `read` / `act` | `drive.file` (app-created & Picker-selected Sheets/Docs/Slides only) | Read-only |
 | **Drive Workspace (Write)** | `propose_create_drive_file`, `propose_update_drive_file` | `driveLevel`: `act` | `drive.file` | **Always confirmed** via `pending_actions` (returns clickable Google link on execution) |
+| **Receipts & Expenses** | `propose_add_expense_receipt` | `driveLevel`: `act` | `drive.file` | **Always confirmed** via `pending_actions` (uploads receipt to yearly Drive folder + appends row to Expenses Sheet with duplicate detection) |
 | **Web & Deep Research** | `web_search`, `propose_research_job`, `save_document` | Built-in | None | Deep research jobs require confirmation before running in background |
 | **Routines** | `create_routine` | Built-in | Uses only enabled read-only sources | Blocked in turns containing external untrusted data |
 | **Personal Memory** | `list_memories`, `propose_memory` | `memoryEnabled` | None | **Always confirmed** via `pending_actions`; blocks secrets & turns with external data |
@@ -56,10 +60,11 @@ The Progressive Web App is organized into three focused, mobile-first tabs:
 
 ---
 
-## 4. Security & Privacy Architecture
+## 4. Security, Privacy & Observability Architecture
 
 1. **Zero Data Retention AI:** All inference runs via GCP **Vertex AI** (Gemini models)—user prompts and data are never used for model training.
 2. **KMS Envelope Encryption:** Google OAuth `refresh_token`s are encrypted with **Google Cloud KMS** (`userId` AAD) before storage in `users/{userId}/secrets/google_oauth` (locked to Admin SDK only). Short-lived access tokens are minted in memory and never persisted.
 3. **Zero Broad Drive / Gmail Write Access:** `validateGrantedScopes()` enforces a strict allowlist; any forbidden scope (`drive`, `drive.readonly`, `gmail.send`, `gmail.compose`) triggers immediate token revocation and `403 Forbidden`.
-4. **Prompt Injection Defense:** All external content (Gmail, Calendar, Tasks, Drive, Web Search, Attachments) is escaped and wrapped in `<external_untrusted_data source="...">...</external_untrusted_data>` XML delimiters. Reading untrusted external data automatically disables autonomous routine/memory creation and downgrades direct writes to human-confirmed `pending_actions`.
+4. **Prompt Injection Defense & Black Box Traces:** All external content (Gmail, Calendar, Tasks, Drive, Web Search, Attachments) is escaped and wrapped in `<external_untrusted_data source="...">...</external_untrusted_data>` XML delimiters. Reading untrusted external data automatically disables autonomous routine/memory creation and downgrades direct writes to human-confirmed `pending_actions`. Deterministic turn traces (`users/{userId}/traces/{turnId}`) store metadata only (zero external content) and sync with `chatRetentionDays`.
 5. **Session & Endpoint Security:** `HttpOnly` `__session` cookies, strict `Origin` CSRF validation, `zod` input validation on every endpoint, HMAC-SHA256 verification on WhatsApp proxy requests, strict Content Security Policy (CSP), and zero-PII structured Cloud Logging (`logAction`).
+6. **Operator KPI Monitoring & Soft Budget Alerts:** Zero-PII Gemini token & **NIS** cost telemetry (`costCalculator.ts` → Cloud Logging → GCP Cloud Monitoring dashboards) paired with atomic monthly NIS counters (`admin_usage_monthly/{YYYY-MM}`) and deduped WhatsApp Utility template soft-cap alerts (**25 NIS** overall / **4 NIS** per-user at 75%, 90%, and 100%).

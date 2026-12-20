@@ -41,6 +41,106 @@ import {
 
 const PENDING_ACTION_TTL_MS = 15 * 60 * 1000;
 const MAX_OPEN_PENDING_ACTIONS = 5;
+export const MAX_DAILY_CALENDAR_INVITES = 15;
+
+/**
+ * Enforces a per-user daily cap on external Google Calendar invitations.
+ *
+ * @param {Firestore} db Firestore instance.
+ * @param {string} userId Owner userId.
+ * @param {number} inviteCount Number of attendees in this action.
+ * @param {number} [nowMs] Current epoch ms.
+ * @return {Promise<boolean>} True if within daily quota, false if exceeded.
+ */
+export async function consumeCalendarInviteQuota(
+  db: Firestore,
+  userId: string,
+  inviteCount: number,
+  nowMs: number = Date.now()
+): Promise<boolean> {
+  if (inviteCount <= 0) return true;
+  if (inviteCount > MAX_DAILY_CALENDAR_INVITES) return false;
+  const dateKey = new Date(nowMs).toLocaleDateString("en-CA", {
+    timeZone: "Asia/Jerusalem",
+  });
+  const ref = db
+    .collection("users")
+    .doc(userId)
+    .collection("rate_limits")
+    .doc("calendar_invites");
+  let allowed = false;
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists ?
+      (snap.data() as {dateKey?: string; count?: number}) :
+      undefined;
+    const currentCount = prev?.dateKey === dateKey ? (prev.count ?? 0) : 0;
+    if (currentCount + inviteCount > MAX_DAILY_CALENDAR_INVITES) {
+      allowed = false;
+      return;
+    }
+    allowed = true;
+    tx.set(
+      ref,
+      {
+        dateKey,
+        count: currentCount + inviteCount,
+        updatedAt: Timestamp.fromMillis(nowMs),
+      },
+      {merge: true}
+    );
+  });
+  return allowed;
+}
+
+/**
+ * Builds a Google Calendar event JSON body and enforces invite quota if needed.
+ *
+ * @param {ActionDeps} deps Action dependencies.
+ * @param {string} userId Owner userId.
+ * @param {Record<string, unknown>} payload Validated event payload.
+ * @return {Promise<object>} Event body and invite count.
+ */
+async function prepareCalendarEventBody(
+  deps: ActionDeps,
+  userId: string,
+  payload: Record<string, unknown>
+): Promise<{body: Record<string, unknown>; inviteCount: number}> {
+  const attendees = Array.isArray(payload.attendees) ?
+    (payload.attendees as string[]) :
+    [];
+  if (attendees.length > 0) {
+    const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+    const allowed = await consumeCalendarInviteQuota(
+      deps.db,
+      userId,
+      attendees.length,
+      nowMs
+    );
+    if (!allowed) {
+      logAction(
+        "calendar.invites.rate_limited",
+        {userId, resultCount: attendees.length},
+        "warn"
+      );
+      throw new Error("CALENDAR_INVITE_RATE_LIMITED");
+    }
+  }
+  const body: Record<string, unknown> = {
+    ...(payload.title ? {summary: payload.title} : {}),
+    ...(payload.startIso ?
+      {start: {dateTime: payload.startIso, timeZone: "Asia/Jerusalem"}} :
+      {}),
+    ...(payload.endIso ?
+      {end: {dateTime: payload.endIso, timeZone: "Asia/Jerusalem"}} :
+      {}),
+    ...(payload.location ? {location: payload.location} : {}),
+    ...(attendees.length > 0 ?
+      {attendees: attendees.map((email) => ({email}))} :
+      {}),
+  };
+  return {body, inviteCount: attendees.length};
+}
 
 export interface ActionDeps extends MagicLinkDeps {
   db: Firestore;
@@ -366,20 +466,28 @@ async function executeApprovedGoogleWrite(
   }
 
   if (toolName === "create_event") {
+    const {body, inviteCount} = await prepareCalendarEventBody(
+      deps,
+      userId,
+      payload
+    );
+    const sendUpdates = inviteCount > 0 ? "?sendUpdates=all" : "";
     const r = await fetchImpl(
-      "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events${sendUpdates}`,
       {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          summary: payload.title,
-          start: {dateTime: payload.startIso, timeZone: "Asia/Jerusalem"},
-          end: {dateTime: payload.endIso, timeZone: "Asia/Jerusalem"},
-          ...(payload.location ? {location: payload.location} : {}),
-        }),
+        body: JSON.stringify(body),
       }
     );
     if (!r.ok) throw new Error(`CALENDAR_HTTP_${r.status}`);
+    if (inviteCount > 0) {
+      logAction("calendar.invites.sent", {userId, resultCount: inviteCount});
+      return (
+        `האירוע "${String(payload.title)}" נוסף ליומן ` +
+        `והזמנות נשלחו ל-${inviteCount} מוזמנים.`
+      );
+    }
     return `האירוע "${String(payload.title)}" נוסף ליומן.`;
   }
 
@@ -434,25 +542,26 @@ async function executeApprovedGoogleWrite(
 
   // update_event
   const eventId = encodeURIComponent(String(payload.eventId));
+  const {body, inviteCount} = await prepareCalendarEventBody(
+    deps,
+    userId,
+    payload
+  );
+  const sendUpdates = inviteCount > 0 ? "?sendUpdates=all" : "";
   const r = await fetchImpl(
     "https://www.googleapis.com/calendar/v3/calendars/primary/events/" +
-      eventId,
+      `${eventId}${sendUpdates}`,
     {
       method: "PATCH",
       headers,
-      body: JSON.stringify({
-        ...(payload.title ? {summary: payload.title} : {}),
-        ...(payload.startIso ?
-          {start: {dateTime: payload.startIso, timeZone: "Asia/Jerusalem"}} :
-          {}),
-        ...(payload.endIso ?
-          {end: {dateTime: payload.endIso, timeZone: "Asia/Jerusalem"}} :
-          {}),
-        ...(payload.location ? {location: payload.location} : {}),
-      }),
+      body: JSON.stringify(body),
     }
   );
   if (!r.ok) throw new Error(`CALENDAR_HTTP_${r.status}`);
+  if (inviteCount > 0) {
+    logAction("calendar.invites.sent", {userId, resultCount: inviteCount});
+    return `האירוע ביומן עודכן ונשלחו הזמנות ל-${inviteCount} מוזמנים.`;
+  }
   return "האירוע ביומן עודכן בהצלחה.";
 }
 

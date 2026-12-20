@@ -175,6 +175,14 @@ function createInMemoryDb() {
           const cur = store.get(ref.path) ?? {};
           store.set(ref.path, {...cur, ...data});
         },
+        set: (
+          ref: ReturnType<typeof makeDocRef>,
+          data: Record<string, unknown>,
+          opts?: {merge?: boolean}
+        ) => {
+          const cur = opts?.merge ? (store.get(ref.path) ?? {}) : {};
+          store.set(ref.path, {...cur, ...data});
+        },
       };
       return fn(tx);
     },
@@ -500,5 +508,147 @@ describe("Phase 3: Confirmed Actions & Incremental Consent", () => {
 
       expect(cbRes.statusCode).toBe(403);
       expect(revokeSpy).toHaveBeenCalledWith("1//escalated");
+    });
+
+  it("forces approval for calendar attendees and enforces daily invite quota",
+    async () => {
+      const {db, store} = createInMemoryDb();
+      const sessA = "a".repeat(40);
+      store.set(`web_sessions/${sha256Hex(sessA)}`, {
+        userId: "userA",
+        expiresAt: Timestamp.fromMillis(NOW_MS + 86400_000),
+        lastAuthAt: Timestamp.fromMillis(NOW_MS),
+        createdAt: Timestamp.fromMillis(NOW_MS),
+      });
+      store.set("users/userA/config/preferences", {
+        calendarLevel: "act",
+        calendarEnabled: true,
+        familySharedEnabled: false,
+      });
+      store.set("users/userA/secrets/google_oauth", {
+        encryptedRefreshToken: Buffer.from("1//rt").toString("base64"),
+        scopes: ["https://www.googleapis.com/auth/calendar.events"],
+        googleSub: "sub-a",
+      });
+
+      const fetchSpy = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({items: []}),
+      }));
+
+      // Invalid >5 attendees is rejected
+      const tooManyRes = JSON.parse(
+        await executeWorkspaceTool(
+          {
+            db: db as never,
+            clientId: "cid",
+            clientSecret: "csec",
+            kmsClient: mockKms,
+            getAccessToken: async () => "ya29.ok",
+            fetchFn: fetchSpy as never,
+          },
+          "userA",
+          "create_event",
+          {
+            title: "Spam meeting",
+            startIso: "2026-12-18T10:00:00+02:00",
+            endIso: "2026-12-18T11:00:00+02:00",
+            attendees: [
+              "a@example.com",
+              "b@example.com",
+              "c@example.com",
+              "d@example.com",
+              "e@example.com",
+              "f@example.com",
+            ],
+          }
+        )
+      ) as {error?: string};
+      expect(tooManyRes.error).toBe("INVALID_ARGUMENTS");
+
+      // Valid attendees forces awaiting_user_approval (never auto-executes)
+      const proposed = JSON.parse(
+        await executeWorkspaceTool(
+          {
+            db: db as never,
+            clientId: "cid",
+            clientSecret: "csec",
+            kmsClient: mockKms,
+            getAccessToken: async () => "ya29.ok",
+            fetchFn: fetchSpy as never,
+          },
+          "userA",
+          "create_event",
+          {
+            title: "Team Sync",
+            startIso: "2026-12-18T10:00:00+02:00",
+            endIso: "2026-12-18T11:00:00+02:00",
+            attendees: [
+              "Guest@Example.com",
+              "guest@example.com",
+              "bob@example.com",
+            ],
+          }
+        )
+      ) as {status: string; actionId: string};
+      expect(proposed.status).toBe("awaiting_user_approval");
+      const postCalls = fetchSpy.mock.calls.filter((c) => {
+        const init = (c as unknown as [string, RequestInit?])[1];
+        return init?.method === "POST";
+      });
+      expect(postCalls).toHaveLength(0);
+
+      // Approving sends ?sendUpdates=all with deduplicated lowercase attendees
+      const approveFetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({id: "ev-1"}),
+      }));
+      const approveRes = createMockRes();
+      await handleApproveAction(
+        createMockReq({
+          method: "POST",
+          headers: {
+            Origin: "https://assistant.mytiktak.com",
+            Cookie: `__session=${sessA}`,
+          },
+        }),
+        approveRes as unknown as Response,
+        {
+          db: db as never,
+          clientId: "cid",
+          clientSecret: "csec",
+          kmsClient: mockKms,
+          nowMs: () => NOW_MS,
+          getAccessToken: async () => "ya29.ok",
+          fetchFn: approveFetch as never,
+        },
+        proposed.actionId
+      );
+      expect(approveRes.statusCode).toBe(200);
+      expect(approveFetch).toHaveBeenCalledTimes(1);
+      const [calUrl, calInit] = approveFetch.mock.calls[0] as unknown as [
+        string,
+        RequestInit,
+      ];
+      expect(calUrl).toContain("?sendUpdates=all");
+      const calBody = JSON.parse(String(calInit.body)) as {
+        attendees: Array<{email: string}>;
+      };
+      expect(calBody.attendees).toEqual([
+        {email: "guest@example.com"},
+        {email: "bob@example.com"},
+      ]);
+
+      // Daily invite quota (15/day) blocks once exceeded
+      const {consumeCalendarInviteQuota} =
+        await import("../handlers/actions.js");
+      expect(
+        await consumeCalendarInviteQuota(db as never, "userA", 13, NOW_MS)
+      ).toBe(true);
+      expect(
+        await consumeCalendarInviteQuota(db as never, "userA", 1, NOW_MS)
+      ).toBe(false);
     });
 });

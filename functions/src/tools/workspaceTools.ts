@@ -201,8 +201,10 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
   create_event: {
     name: "create_event",
     description:
-      "Create a new event directly on the user's primary Google Calendar " +
-      "(no attendees).",
+      "Create a new event on the user's primary Google Calendar. Supports " +
+      "optional attendees (up to 5 email addresses); events with attendees " +
+      "always require user approval via a confirmation card before sending " +
+      "invitations.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -210,6 +212,12 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
         startIso: {type: Type.STRING, description: "Start ISO-8601 datetime"},
         endIso: {type: Type.STRING, description: "End ISO-8601 datetime"},
         location: {type: Type.STRING, description: "Optional location"},
+        attendees: {
+          type: Type.ARRAY,
+          items: {type: Type.STRING},
+          description:
+            "Optional list of guest email addresses to invite (max 5).",
+        },
       },
       required: ["title", "startIso", "endIso"],
     },
@@ -218,7 +226,8 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
     name: "propose_update_event",
     description:
       "Propose updating an existing event on the user's primary Google " +
-      "Calendar (no attendees). Requires user approval.",
+      "Calendar, including optional attendees (up to 5 email addresses). " +
+      "Requires user approval.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -227,6 +236,12 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
         startIso: {type: Type.STRING, description: "Updated start ISO-8601"},
         endIso: {type: Type.STRING, description: "Updated end ISO-8601"},
         location: {type: Type.STRING, description: "Updated location"},
+        attendees: {
+          type: Type.ARRAY,
+          items: {type: Type.STRING},
+          description:
+            "Optional list of guest email addresses to invite (max 5).",
+        },
       },
       required: ["eventId"],
     },
@@ -1223,10 +1238,17 @@ export async function executeWorkspaceTool(
       }
     }
 
+    const hasAttendees =
+      toolName === "create_event" &&
+      Array.isArray(validated.attendees) &&
+      validated.attendees.length > 0;
+
     if (
       toolName.startsWith("propose_") ||
       (isDirectWriteTool &&
-        (deps.requireWriteApproval || conflictWarnings.length > 0))
+        (deps.requireWriteApproval ||
+          conflictWarnings.length > 0 ||
+          hasAttendees))
     ) {
       const payloadWithWarnings =
         conflictWarnings.length > 0 ?
@@ -1284,10 +1306,14 @@ export async function executeWorkspaceTool(
           conflictWarnings.length > 0 ?
             "Potential scheduling collision or duplicate detected. " +
               "Action proposed via confirmation card; warn the user clearly." :
-            isDirectWriteTool ?
-              "External untrusted data was read in this turn. " +
-                "Action proposed for safety; user must approve via card." :
-              "Action proposed. User must approve via the action card.",
+            hasAttendees ?
+              "Event includes external attendees. Action proposed via " +
+                "confirmation card; user must approve before invitations " +
+                "are sent." :
+              isDirectWriteTool ?
+                "External untrusted data was read in this turn. " +
+                  "Action proposed for safety; user must approve via card." :
+                "Action proposed. User must approve via the action card.",
       });
     }
   }

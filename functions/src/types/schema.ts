@@ -357,11 +357,20 @@ export const UpdateTaskPayloadSchema = z.object({
   conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
+export const MAX_EVENT_ATTENDEES = 5;
+
+const EventAttendeesSchema = z
+  .array(z.string().trim().toLowerCase().email().max(254))
+  .max(MAX_EVENT_ATTENDEES)
+  .transform((list) => Array.from(new Set(list)))
+  .optional();
+
 export const CreateEventPayloadSchema = z.object({
   title: z.string().trim().min(1).max(200),
   startIso: z.string().datetime({offset: true}),
   endIso: z.string().datetime({offset: true}),
   location: z.string().trim().max(200).optional(),
+  attendees: EventAttendeesSchema,
   conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
@@ -371,6 +380,7 @@ export const UpdateEventPayloadSchema = z.object({
   startIso: z.string().datetime({offset: true}).optional(),
   endIso: z.string().datetime({offset: true}).optional(),
   location: z.string().trim().max(200).optional(),
+  attendees: EventAttendeesSchema,
   conflictWarnings: z.array(z.string().max(300)).max(10).optional(),
 });
 
