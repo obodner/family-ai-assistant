@@ -76,7 +76,7 @@ export const ListCalendarEventsArgsSchema = z.object({
 });
 
 export const ListTasksArgsSchema = z.object({
-  maxResults: z.number().int().min(1).max(10).default(10),
+  maxResults: z.number().int().min(1).max(25).default(25),
   showCompleted: z.boolean().default(false),
 });
 
@@ -149,7 +149,7 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
       properties: {
         maxResults: {
           type: Type.INTEGER,
-          description: "Max tasks (1-10)",
+          description: "Max tasks (1-25)",
         },
         showCompleted: {
           type: Type.BOOLEAN,

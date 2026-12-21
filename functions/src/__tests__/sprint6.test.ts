@@ -472,7 +472,7 @@ describe("Phase 6: Agile Scheduled Routines", () => {
     expect(body1.routines).toHaveLength(1);
     expect(body1.routines[0].routineId).toBe(DEFAULT_DAILY_TASKS_ROUTINE_ID);
 
-    // 3. Routine binds propose_complete_task and stays silent on NO_TASKS_TODAY
+    // 3. Routine binds complete_task and posts message on NO_TASKS_TODAY
     const boundToolNames: string[] = [];
     const pushes: string[] = [];
     const silentStatus = await processRoutineRun(
@@ -501,10 +501,14 @@ describe("Phase 6: Agile Scheduled Routines", () => {
     expect(silentStatus).toBe("executed");
     expect(boundToolNames).toContain("list_tasks");
     expect(boundToolNames).toContain("complete_task");
-    expect(pushes).toHaveLength(0);
-    expect(store.get("users/userA/sessions/active")).toBeUndefined();
+    const sessAfterScheduled = store.get("users/userA/sessions/active") as {
+      messages: Array<{content: string}>;
+    };
+    expect(sessAfterScheduled.messages[0].content).toContain(
+      "אין משימות פתוחות להיום."
+    );
 
-    // 4. Manual run with NO_TASKS_TODAY posts friendly Hebrew feedback
+    // 4. Manual run with NO_TASKS_TODAY also posts friendly Hebrew feedback
     const manualStatus = await processRoutineRun(
       {
         db: db as never,
@@ -526,7 +530,7 @@ describe("Phase 6: Agile Scheduled Routines", () => {
     const sessAfterManual = store.get("users/userA/sessions/active") as {
       messages: Array<{content: string}>;
     };
-    expect(sessAfterManual.messages[0].content).toContain(
+    expect(sessAfterManual.messages[1].content).toContain(
       "אין משימות פתוחות להיום."
     );
 

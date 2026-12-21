@@ -45,11 +45,12 @@ const MAX_ROUTINE_TOOL_ITERS = 4;
 const MAX_TASK_PROPOSALS_PER_RUN = 5;
 export const DEFAULT_DAILY_TASKS_ROUTINE_ID = "daily-tasks-wrapup";
 const DEFAULT_DAILY_TASKS_ROUTINE_PROMPT =
-  "בדוק את המשימות הפתוחות שלי להיום (showCompleted: false). " +
-  "הצג את כל המשימות הפתוחות של היום ברשימת תבליטים (bullet points, " +
+  "קרא ל-list_tasks עם maxResults: 25 ו-showCompleted: false. " +
+  "הצג את כל המשימות הפתוחות להיום, משימות באיחור (due לפני היום), " +
+  "ומשימות פתוחות ללא תאריך יעד ברשימת תבליטים (bullet points, " +
   "לדוגמה '• שם המשימה'), ושאל אותי האם ארצה לסמן אותן כהושלמו " +
   "(את כולן או חלק מהן). אל תסמן עדיין משימות כהושלמו לפני שאענה. " +
-  "אם אין משימות פתוחות להיום, השב בדיוק: NO_TASKS_TODAY";
+  "אם אין משימות פתוחות בכלל, השב בדיוק: NO_TASKS_TODAY";
 
 export interface RoutineTaskPayload {
   userId: string;
@@ -755,6 +756,35 @@ export async function processRoutineRun(
     allowedToolNames.has(t.name || "")
   );
 
+  // Skip cleanly if tasks source is required but disabled or unapproved
+  if (
+    srcSet.has("tasks") &&
+    !restrictedTools.some((t) => t.name === "list_tasks")
+  ) {
+    await appendRoutineMessage(
+      deps.db,
+      userId,
+      `הרוטינה "${routine.title}" דולגה כי הגישה למשימות Google כבויה ` +
+        "או לא אושרה בהגדרות.",
+      nowMs
+    );
+    await routineRef.update({
+      lastRunAt: Timestamp.fromMillis(nowMs),
+      lastStatus: "skipped",
+    });
+    await runRef.update({
+      status: "skipped",
+      finishedAt: Timestamp.fromMillis(nowMs),
+    });
+    logAction("routine.skipped", {
+      userId,
+      routineId,
+      runKey,
+      reason: "tasks_not_enabled",
+    }, "warn");
+    return "skipped";
+  }
+
   try {
     const nowDate = new Date(nowMs);
     const ilTime = nowDate.toLocaleString("en-CA", {
@@ -803,6 +833,7 @@ export async function processRoutineRun(
           vertexai: true,
           project: deps.projectId,
           location: inp.location,
+          httpOptions: {timeout: 45_000},
         });
         const r = await ai.models.generateContent({
           model: inp.model,
@@ -835,13 +866,45 @@ export async function processRoutineRun(
     let routineUsage: TokenUsage | undefined;
 
     for (let i = 0; i < MAX_ROUTINE_TOOL_ITERS; i++) {
-      const res = await runModel({
-        model,
-        location,
-        systemInstruction,
-        contents,
-        tools: restrictedTools,
-      });
+      let res: LlmTurnResult | undefined;
+      const backoffMs = [1500, 3500];
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+        const tryLoc =
+          attempt === backoffMs.length && location !== "global" ?
+            "global" :
+            location;
+        try {
+          res = await runModel({
+            model,
+            location: tryLoc,
+            systemInstruction,
+            contents,
+            tools: restrictedTools,
+          });
+          lastErr = undefined;
+          break;
+        } catch (llmErr) {
+          lastErr = llmErr;
+          const status = (llmErr as {status?: number}).status;
+          const errName = (llmErr as {name?: string}).name ?? "";
+          const errMsg = (llmErr as {message?: string}).message ?? "";
+          const isTimeout =
+            errName === "AbortError" ||
+            errMsg.toLowerCase().includes("timeout");
+          if (
+            (status === 429 || status === 503 || isTimeout) &&
+            attempt < backoffMs.length
+          ) {
+            await new Promise((r) => setTimeout(r, backoffMs[attempt]));
+            continue;
+          }
+          throw llmErr;
+        }
+      }
+      if (!res) {
+        throw lastErr ?? new Error("EMPTY_ROUTINE_LLM_RESULT");
+      }
       routineUsage = mergeTokenUsage(routineUsage, res.usage);
       const calls = res.functionCalls ?? [];
       if (calls.length === 0) {
@@ -896,32 +959,6 @@ export async function processRoutineRun(
 
     const trimmedRaw = finalRawText.trim();
     const isNoTasksToday = trimmedRaw === "NO_TASKS_TODAY";
-    if (isNoTasksToday && !payload.manual) {
-      await routineRef.update({
-        lastRunAt: Timestamp.fromMillis(nowMs),
-        lastStatus: "executed",
-        failureCount: 0,
-      });
-      await runRef.update({
-        status: "executed",
-        finishedAt: Timestamp.fromMillis(nowMs),
-      });
-      logAction("routine.executed", {
-        userId,
-        routineId,
-        runKey,
-        model,
-        reason: "no_tasks_today",
-        ...buildUsageAuditFields(model, routineUsage),
-      });
-      await recordMonthlyUsageAndCheckAlerts(deps.db, {
-        userId,
-        model,
-        usage: routineUsage,
-      });
-      return "executed";
-    }
-
     const safeText = isNoTasksToday ?
       "אין משימות פתוחות להיום." :
       stripAllUrls(finalRawText) ||

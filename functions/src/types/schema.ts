@@ -83,6 +83,13 @@ export const ChatRetentionDaysSchema = z.union([
 ]);
 export type ChatRetentionDays = z.infer<typeof ChatRetentionDaysSchema>;
 
+export type ReceiptRoutineFrequency = "daily" | "weekly" | "monthly";
+export const ReceiptRoutineFrequencySchema = z.enum([
+  "daily",
+  "weekly",
+  "monthly",
+]);
+
 /**
  * Firestore document: users/{userId}/config/preferences
  */
@@ -101,6 +108,17 @@ export interface UserPreferences {
   expensesSheetTabName?: string | null;
   expensesReceiptsFolderId?: string | null;
   expensesReceiptsFolderName?: string | null;
+  receiptRoutineEnabled?: boolean;
+  receiptRoutineFrequency?: ReceiptRoutineFrequency;
+  receiptRoutineDay?: number | null;
+  receiptRoutineTime?: string;
+  receiptSourceFolderId?: string | null;
+  receiptSourceFolderName?: string | null;
+  receiptLastSyncMs?: number | null;
+  watchdogEnabled?: boolean;
+  watchdogDriftPct?: number;
+  watchdogDriftAbs?: number;
+  watchdogVatRate?: number;
   voiceEnabled?: boolean;
   memoryEnabled?: boolean;
   blackBoxEnabled?: boolean;
@@ -124,6 +142,17 @@ export const UserPreferencesSchema = z.object({
   expensesSheetTabName: z.string().max(100).nullable().optional(),
   expensesReceiptsFolderId: z.string().min(5).max(128).nullable().optional(),
   expensesReceiptsFolderName: z.string().max(150).nullable().optional(),
+  receiptRoutineEnabled: z.boolean().optional(),
+  receiptRoutineFrequency: ReceiptRoutineFrequencySchema.optional(),
+  receiptRoutineDay: z.number().int().min(0).max(28).nullable().optional(),
+  receiptRoutineTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  receiptSourceFolderId: z.string().min(5).max(128).nullable().optional(),
+  receiptSourceFolderName: z.string().max(150).nullable().optional(),
+  receiptLastSyncMs: z.number().int().nonnegative().nullable().optional(),
+  watchdogEnabled: z.boolean().optional(),
+  watchdogDriftPct: z.number().min(0.5).max(50).optional(),
+  watchdogDriftAbs: z.number().min(0).max(10_000).optional(),
+  watchdogVatRate: z.number().min(0).max(0.5).optional(),
   voiceEnabled: z.boolean().default(true),
   memoryEnabled: z.boolean().default(true),
   blackBoxEnabled: z.boolean().default(true),
@@ -316,6 +345,16 @@ export const UpdatePreferencesRequestSchema = z.object({
   driveLevel: ReadActLevelSchema.optional(),
   expensesSheetId: z.string().min(5).max(128).nullable().optional(),
   expensesSheetTabName: z.string().trim().min(1).max(100).nullable().optional(),
+  receiptRoutineEnabled: z.boolean().optional(),
+  receiptRoutineFrequency: ReceiptRoutineFrequencySchema.optional(),
+  receiptRoutineDay: z.number().int().min(0).max(28).nullable().optional(),
+  receiptRoutineTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  receiptSourceFolderId: z.string().min(5).max(128).nullable().optional(),
+  receiptSourceFolderName: z.string().max(150).nullable().optional(),
+  watchdogEnabled: z.boolean().optional(),
+  watchdogDriftPct: z.number().min(0.5).max(50).optional(),
+  watchdogDriftAbs: z.number().min(0).max(10_000).optional(),
+  watchdogVatRate: z.number().min(0).max(0.5).optional(),
   voiceEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   blackBoxEnabled: z.boolean().optional(),
@@ -619,10 +658,17 @@ export const ChatRequestSchema = z
     messageId: z.string().min(8).max(128),
     text: z.string().trim().max(4096).optional().default(""),
     attachment: ChatAttachmentSchema.optional(),
+    attachments: z.array(ChatAttachmentSchema).max(5).optional(),
   })
-  .refine((data) => data.text.length >= 1 || Boolean(data.attachment), {
-    message: "Either text or attachment is required",
-  });
+  .refine(
+    (data) =>
+      data.text.length >= 1 ||
+      Boolean(data.attachment) ||
+      Boolean(data.attachments && data.attachments.length > 0),
+    {
+      message: "Either text or attachment is required",
+    }
+  );
 
 export interface EphemeralAttachmentDoc {
   userId: string;
@@ -784,3 +830,327 @@ export interface UserDriveFileDoc {
   source: "picked" | "created";
   addedAt: Timestamp;
 }
+
+// ============================================================
+// Batch Receipt Capture, Dedup Ledger & Watchdog-Ready Schema
+// ============================================================
+
+export const ReceiptDocumentTypeSchema = z.enum([
+  "invoice",
+  "receipt",
+  "credit_note",
+]);
+export type ReceiptDocumentType = z.infer<typeof ReceiptDocumentTypeSchema>;
+
+export const ReceiptLineItemSchema = z.object({
+  rawName: z.string().trim().min(1).max(200),
+  qty: z.coerce.number().finite().nonnegative().max(1_000_000).default(1),
+  unit: z.string().trim().max(40).nullish(),
+  unitPrice: z.coerce.number().finite().max(10_000_000).default(0),
+  lineDiscount: z.coerce.number().finite().nonnegative().max(10_000_000)
+    .nullish(),
+  lineTotal: z.coerce.number().finite().max(10_000_000).default(0),
+});
+export type ReceiptLineItem = z.infer<typeof ReceiptLineItemSchema>;
+
+export const ExtractedReceiptSchema = z.object({
+  isFinancialReceipt: z.boolean().default(true),
+  confidence: z.coerce.number().min(0).max(1).default(0.8),
+  documentType: ReceiptDocumentTypeSchema.default("receipt"),
+  expenseGroup: z.string().trim().max(100).default("שונות"),
+  expenseType: z.string().trim().max(100).default(""),
+  vendor: z.string().trim().max(150).default(""),
+  vendorTaxId: z.string().trim().max(40).nullish(),
+  invoiceNumber: z.string().trim().max(100).default(""),
+  invoiceDate: z.string().trim().max(30).default(""),
+  invoiceTime: z.string().trim().max(20).nullish(),
+  subtotal: z.coerce.number().finite().max(10_000_000).nullish(),
+  vatAmount: z.coerce.number().finite().max(10_000_000).nullish(),
+  amount: z.coerce.number().finite().max(10_000_000).default(0),
+  currency: z.string().trim().max(10).default("₪"),
+  description: z.string().trim().max(500).default(""),
+  receiptFileName: z.string().trim().max(150).default("receipt"),
+  isNewCategoryOrType: z.boolean().optional(),
+  newCategoryNote: z.string().trim().max(200).optional(),
+  lineItems: z.array(ReceiptLineItemSchema).max(100).nullish(),
+});
+export type ExtractedReceipt = z.infer<typeof ExtractedReceiptSchema>;
+
+export type ReceiptBatchStatus =
+  | "extracting"
+  | "pending_approval"
+  | "partially_approved"
+  | "approved"
+  | "cancelled"
+  | "failed";
+
+export type ReceiptBatchSource =
+  | "chat_upload"
+  | "drive_routine"
+  | "drive_manual";
+
+export type ReceiptBatchItemStatus =
+  | "pending"
+  | "valid"
+  | "duplicate"
+  | "needs_review"
+  | "error"
+  | "approved"
+  | "skipped";
+
+export interface ReceiptBatchItem {
+  itemId: string;
+  originalFileName: string;
+  mimeType: string;
+  attachmentId?: string;
+  driveFileId?: string;
+  contentHash: string;
+  status: ReceiptBatchItemStatus;
+  checked: boolean;
+  extracted?: ExtractedReceipt;
+  duplicateReason?: string;
+  duplicateOfLedgerId?: string;
+  errorReason?: string;
+  driveArchiveUrl?: string;
+  watchdogSummary?: string;
+  watchdogReport?: WatchdogCheckResult;
+}
+
+export interface ReceiptBatchSummary {
+  total: number;
+  valid: number;
+  duplicate: number;
+  needsReview: number;
+  watchdogAlerts: number;
+}
+
+/**
+ * Firestore document: users/{userId}/receipt_batches/{batchId}
+ * Backend Admin SDK only.
+ */
+export interface ReceiptBatchDoc {
+  batchId: string;
+  userId: string;
+  status: ReceiptBatchStatus;
+  source: ReceiptBatchSource;
+  sheetId?: string | null;
+  sheetName?: string | null;
+  tabName?: string | null;
+  targetFolderId?: string | null;
+  targetFolderName?: string | null;
+  summary: ReceiptBatchSummary;
+  items: ReceiptBatchItem[];
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+  expiresAt: Timestamp;
+  approvedAt?: Timestamp;
+  approvedCount?: number;
+  failedCount?: number;
+}
+
+/**
+ * Firestore document: users/{userId}/receipt_ledger/{ledgerId}
+ * Backend Admin SDK only.
+ */
+export interface ReceiptLedgerDoc {
+  ledgerId: string;
+  batchId?: string;
+  contentHash: string;
+  driveFileId?: string;
+  compositeKey: string;
+  driveArchiveFileId?: string;
+  driveArchiveUrl?: string;
+  vendor: string;
+  vendorNorm: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  amount: number;
+  currency: string;
+  documentType: ReceiptDocumentType;
+  approvedAt: Timestamp;
+}
+
+/**
+ * Firestore document: users/{userId}/receipt_sync_runs/{runId}
+ * Backend Admin SDK only.
+ */
+export interface ReceiptSyncRunDoc {
+  runId: string;
+  trigger: "scheduled" | "manual";
+  startedAt: Timestamp;
+  finishedAt?: Timestamp;
+  scanned: number;
+  queued: number;
+  skippedDuplicate: number;
+  failed: number;
+  batchId?: string | null;
+  status: "running" | "completed" | "no_new_files" | "error";
+  errorMessage?: string;
+}
+
+export const ReceiptBatchUploadFileSchema = z.object({
+  fileName: z.string().trim().min(1).max(200),
+  mimeType: z.enum([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "application/pdf",
+  ]),
+  dataBase64: z.string().min(16).max(14_000_000),
+});
+
+export const ReceiptBatchUploadRequestSchema = z.object({
+  files: z.array(ReceiptBatchUploadFileSchema).min(1).max(10),
+});
+
+export const ReceiptBatchItemOverrideSchema = z.object({
+  expenseGroup: z.string().trim().min(1).max(100).optional(),
+  expenseType: z.string().trim().max(100).optional(),
+  vendor: z.string().trim().min(1).max(150).optional(),
+  invoiceNumber: z.string().trim().max(100).optional(),
+  invoiceDate: z.string().trim().min(1).max(30).optional(),
+  amount: z.number().finite().nonnegative().max(10_000_000).optional(),
+  description: z.string().trim().max(500).optional(),
+  receiptFileName: z.string().trim().min(1).max(150).optional(),
+});
+
+export const ApproveReceiptBatchRequestSchema = z.object({
+  items: z.array(
+    z.object({
+      itemId: z.string().min(1).max(100),
+      checked: z.boolean(),
+      overrides: ReceiptBatchItemOverrideSchema.optional(),
+    })
+  ).min(1).max(25),
+});
+
+// ============================================================
+// PriceWatch Watchdog Types & Schemas
+// ============================================================
+
+export type WatchdogAlertType =
+  | "price_drift"
+  | "math_error"
+  | "vat_error"
+  | "duplicate"
+  | "open_credit"
+  | "new_vendor";
+
+export type WatchdogAlertSeverity = "high" | "medium" | "info";
+
+export interface WatchdogAlert {
+  type: WatchdogAlertType;
+  severity: WatchdogAlertSeverity;
+  messageHe: string;
+  itemName?: string;
+  chargedUnitPrice?: number;
+  lastUnitPrice?: number;
+  lastInvoiceDate?: string;
+  qty?: number;
+  deltaPct?: number;
+  overchargeAmount?: number;
+  creditId?: string;
+  creditInvoiceNumber?: string;
+  creditAmount?: number;
+}
+
+export interface WatchdogCheckResult {
+  status: "ok" | "alert" | "new_vendor";
+  potentialOverchargeTotal: number;
+  currency: string;
+  alerts: WatchdogAlert[];
+  summaryLine: string;
+  vendorName?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+}
+
+export interface VendorDoc {
+  vendorId: string;
+  displayName: string;
+  normalizedName: string;
+  taxId?: string;
+  defaultCurrency: string;
+  invoiceCount: number;
+  createdAt: Timestamp;
+  lastInvoiceAt: Timestamp;
+}
+
+export interface VendorPricePoint {
+  invoiceNumber: string;
+  date: string;
+  unitPrice: number;
+  qty: number;
+}
+
+export interface VendorItemDoc {
+  itemId: string;
+  canonicalName: string;
+  normalizedName: string;
+  aliases: string[];
+  unit: string;
+  lastUnitPrice: number;
+  lastInvoiceDate: string;
+  avgUnitPrice: number;
+  recentPrices: VendorPricePoint[];
+  updatedAt: Timestamp;
+}
+
+export type WatchdogCreditStatus = "open" | "applied" | "dismissed";
+
+export interface WatchdogCreditDoc {
+  creditId: string;
+  vendorId: string;
+  vendorName: string;
+  invoiceNumber: string;
+  amount: number;
+  currency: string;
+  issuedDate: string;
+  status: WatchdogCreditStatus;
+  appliedToInvoiceId?: string;
+  createdAt: Timestamp;
+}
+
+export interface WatchdogReportDoc extends WatchdogCheckResult {
+  reportId: string;
+  batchId?: string;
+  vendorId: string;
+  createdAt: Timestamp;
+}
+
+export const WatchdogCreditStatusUpdateSchema = z.object({
+  status: z.enum(["open", "applied", "dismissed"]),
+  appliedToInvoiceId: z.string().trim().max(100).optional(),
+});
+
+export const WatchdogDisputeDraftRequestSchema = z.object({
+  vendorName: z.string().trim().min(1).max(150),
+  invoiceNumber: z.string().trim().max(100).default(""),
+  invoiceDate: z.string().trim().max(30).default(""),
+  currency: z.string().trim().max(10).default("₪"),
+  alerts: z.array(
+    z.object({
+      type: z.enum([
+        "price_drift",
+        "math_error",
+        "vat_error",
+        "duplicate",
+        "open_credit",
+        "new_vendor",
+      ]),
+      severity: z.enum(["high", "medium", "info"]),
+      messageHe: z.string().max(400),
+      itemName: z.string().max(200).optional(),
+      chargedUnitPrice: z.number().finite().optional(),
+      lastUnitPrice: z.number().finite().optional(),
+      lastInvoiceDate: z.string().max(40).optional(),
+      qty: z.number().finite().optional(),
+      deltaPct: z.number().finite().optional(),
+      overchargeAmount: z.number().finite().optional(),
+      creditInvoiceNumber: z.string().max(100).optional(),
+      creditAmount: z.number().finite().optional(),
+    })
+  ).max(50),
+});

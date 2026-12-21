@@ -81,7 +81,7 @@ export function fileTypeToMimeType(fileType: DriveFileType): AllowedDriveMime {
  * @param {string} userId Verified owner userId.
  * @return {Promise<object>} Resolved access token and user preferences.
  */
-async function resolveDriveAccessToken(
+export async function resolveDriveAccessToken(
   deps: DriveApiDeps,
   userId: string
 ): Promise<{accessToken: string; prefs: Partial<UserPreferences>}> {

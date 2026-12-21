@@ -15,7 +15,7 @@
     href="https://fonts.googleapis.com/css2?family=Playpen+Sans+Hebrew:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=49" />
+  <link rel="stylesheet" href="/styles.css?v=60" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://apis.google.com/js/api.js" async defer></script>
 </head>
@@ -34,15 +34,48 @@
   <main class="container">
     <header class="header brand-header">
       <img src="/logo.png" alt="TikTak" class="brand-logo" />
-      <div>
-        <h1 id="page-title">העוזר האישי</h1>
-        <p class="subtitle">
-          צ׳אט פרטי, התראות והרשאות
-          <span class="google-word" dir="ltr"><span class="g-blue">G</span><span class="g-red">o</span><span class="g-yellow">o</span><span class="g-blue">g</span><span class="g-green">l</span><span class="g-red">e</span></span>
-        </p>
+      <div class="brand-title-wrap">
+        <div class="brand-title-row">
+          <h1 id="page-title">העוזר האישי</h1>
+          <span class="brand-sparkle" aria-hidden="true">✨</span>
+        </div>
+      </div>
+      <div id="nav-menu-wrap" class="nav-menu-wrap hidden">
+        <button
+          id="nav-menu-btn"
+          class="nav-menu-btn"
+          type="button"
+          aria-label="תפריט ניווט"
+          aria-expanded="false"
+          aria-controls="nav-menu"
+        >
+          <span class="hamburger-icon" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </span>
+          <span id="nav-menu-badge" class="nav-badge hidden">0</span>
+          <span id="nav-update-dot" class="nav-update-dot hidden" aria-hidden="true"></span>
+        </button>
+        <nav id="nav-menu" class="nav-menu hidden" role="menu">
+          <button id="tab-chat" class="tab active" type="button" role="menuitem">
+            <span>✨ צ׳אט</span>
+            <span id="tab-chat-badge" class="nav-badge-inline hidden">0</span>
+          </button>
+          <button id="tab-docs" class="tab" type="button" role="menuitem">📁 מסמכים</button>
+          <button id="tab-settings" class="tab" type="button" role="menuitem">⚙️ הגדרות</button>
+          <div class="nav-menu-divider" role="separator"></div>
+          <button id="nav-refresh-btn" class="tab nav-refresh-btn" type="button" role="menuitem">
+            <span>🔄 רענן</span>
+            <span id="nav-refresh-badge" class="nav-update-pill hidden">חדש</span>
+          </button>
+        </nav>
       </div>
     </header>
 
+    <button id="update-banner" class="update-banner hidden" type="button">
+      🔄 גרסה חדשה זמינה — לחץ לרענון
+    </button>
     <section id="status-banner" class="banner hidden" role="status"></section>
 
     <section id="magic-link-card" class="card hidden">
@@ -60,12 +93,6 @@
     </section>
 
     <section id="app-shell" class="hidden">
-      <nav class="tabs">
-        <button id="tab-chat" class="tab active" type="button">✨ צ׳אט</button>
-        <button id="tab-docs" class="tab" type="button">📁 מסמכים</button>
-        <button id="tab-settings" class="tab" type="button">⚙️ הגדרות</button>
-      </nav>
-
       <section id="chat-card" class="card">
         <div class="chat-box-wrap">
           <div id="floating-date" class="floating-date"></div>
@@ -92,10 +119,20 @@
             <div id="chat-search-results" class="search-modal-results"></div>
           </div>
         </div>
+        <div id="receipt-batches-panel" class="receipt-batches-panel hidden"></div>
         <div id="pending-actions" class="pending-actions"></div>
         <div id="voice-bar" class="voice-bar hidden">
           <span id="voice-timer">00:00 / 02:00</span>
           <button id="voice-cancel-btn" class="btn ghost" type="button">ביטול</button>
+        </div>
+        <div id="batch-queue-bar" class="batch-queue-bar hidden">
+          <div id="batch-queue-chips" class="batch-queue-chips"></div>
+          <div class="batch-queue-actions">
+            <span id="batch-queue-count" class="muted"></span>
+            <button id="batch-queue-clear-btn" class="btn btn-sm ghost" type="button">נקה</button>
+            <button id="batch-queue-chat-btn" class="btn btn-sm batch-chat-btn" type="button">💬 לצ׳אט</button>
+            <button id="batch-queue-upload-btn" class="btn btn-sm primary" type="button">🧾 כקבלות</button>
+          </div>
         </div>
         <div id="attachment-chip" class="attachment-chip hidden">
           <div class="attachment-chip-info">
@@ -111,11 +148,12 @@
             <button id="att-opt-doc" class="attachment-menu-item" type="button" role="menuitem">📄 מסמך</button>
           </div>
           <input id="file-camera-input" class="hidden" type="file" accept="image/*" capture="environment" />
-          <input id="file-gallery-input" class="hidden" type="file" accept="image/*" />
+          <input id="file-gallery-input" class="hidden" type="file" accept="image/*" multiple />
           <input
             id="file-doc-input"
             class="hidden"
             type="file"
+            multiple
             accept=".pdf,.txt,.md,.csv,.doc,.docx,application/pdf,text/plain,text/csv,text/markdown,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
           />
           <form id="chat-form" class="chat-form">
@@ -157,6 +195,10 @@
               </div>
             </div>
             <div id="expenses-docs-list" class="docs-list"></div>
+            <div id="receipt-sync-runs-section" class="receipt-sync-runs-section hidden">
+              <h3>היסטוריית סנכרון קבלות</h3>
+              <div id="receipt-sync-runs-list" class="docs-list"></div>
+            </div>
             <div class="divider"></div>
           </div>
 
@@ -315,20 +357,58 @@
             </select>
           </div>
 
-          <div id="expenses-settings-block" class="toggle-row hidden">
-            <span>
+          <div id="expenses-settings-block" class="expenses-settings-block hidden">
+            <div class="expenses-top-row">
               <strong>לכידת קבלות להוצאות</strong>
-              <small id="expenses-folder-label" class="muted">תיקיית שמירה: קבלות (לפי שנה) ב-TikTak AI Assistant</small>
-              <div class="expenses-actions">
-                <button id="expenses-create-sheet-btn" class="link-btn" type="button">+ צור גיליון הוצאות חדש</button>
-                <button id="expenses-pick-sheet-btn" class="link-btn" type="button">בחר גיליון מ-Drive</button>
-                <button id="expenses-pick-folder-btn" class="link-btn" type="button">בחר תיקייה ב-Drive</button>
-                <button id="expenses-reset-folder-btn" class="link-btn hidden" type="button">אפס לברירת מחדל</button>
+              <select id="expenses-sheet-select" class="level-select expenses-sheet-select">
+                <option value="">לא נבחר גיליון הוצאות</option>
+              </select>
+            </div>
+            <small id="expenses-folder-label" class="muted expenses-folder-label">תיקיית שמירה: קבלות (לפי שנה) ב-TikTak AI Assistant</small>
+            <div class="expenses-actions">
+              <button id="expenses-create-sheet-btn" class="link-btn" type="button">+ צור גיליון הוצאות חדש</button>
+              <button id="expenses-pick-sheet-btn" class="link-btn" type="button">בחר גיליון מ-Drive</button>
+              <button id="expenses-pick-folder-btn" class="link-btn" type="button">בחר תיקייה ב-Drive</button>
+              <button id="expenses-reset-folder-btn" class="link-btn hidden" type="button">אפס לברירת מחדל</button>
+            </div>
+            <div id="receipt-routine-block" class="receipt-routine-block">
+              <div class="receipt-routine-head">
+                <label class="receipt-routine-toggle">
+                  <input id="receipt-routine-enabled" type="checkbox" />
+                  <span>רוטינת סריקת קבלות אוטומטית</span>
+                </label>
+                <button id="receipt-sync-now-btn" class="btn btn-sm ghost" type="button">הרץ עכשיו</button>
               </div>
-            </span>
-            <select id="expenses-sheet-select" class="level-select">
-              <option value="">לא נבחר גיליון הוצאות</option>
-            </select>
+              <div class="receipt-routine-controls">
+                <select id="receipt-routine-frequency" class="level-select">
+                  <option value="daily">יומי</option>
+                  <option value="weekly" selected>שבועי</option>
+                  <option value="monthly">חודשי</option>
+                </select>
+                <select id="receipt-routine-day" class="level-select"></select>
+                <input id="receipt-routine-time" class="level-select" type="time" value="09:00" />
+              </div>
+            </div>
+            <div id="watchdog-settings-block" class="watchdog-settings-block">
+              <label class="receipt-routine-toggle">
+                <input id="watchdog-enabled" type="checkbox" checked />
+                <span>🛡️ PriceWatch Watchdog (התראות חריגות מחיר)</span>
+              </label>
+              <div class="watchdog-thresholds-row">
+                <label class="watchdog-field">
+                  <small class="muted">סף %</small>
+                  <input id="watchdog-drift-pct" class="level-select" type="number" min="0.5" max="50" step="0.5" value="3" />
+                </label>
+                <label class="watchdog-field">
+                  <small class="muted">סף ₪</small>
+                  <input id="watchdog-drift-abs" class="level-select" type="number" min="0" max="10000" step="1" value="10" />
+                </label>
+                <label class="watchdog-field">
+                  <small class="muted">מע״מ %</small>
+                  <input id="watchdog-vat-pct" class="level-select" type="number" min="0" max="50" step="0.5" value="18" />
+                </label>
+              </div>
+            </div>
           </div>
 
           <label class="toggle-row">
@@ -417,6 +497,19 @@
     </section>
   </main>
 
-  <script src="/app.js?v=47" defer></script>
+  <div id="receipt-preview-modal" class="receipt-preview-modal hidden" role="dialog" aria-modal="true" aria-label="תצוגת קבלה">
+    <div class="receipt-preview-card">
+      <div class="receipt-preview-head">
+        <span id="receipt-preview-title" class="receipt-preview-title"></span>
+        <button id="receipt-preview-close" class="btn btn-sm ghost" type="button">✕ סגור</button>
+      </div>
+      <div class="receipt-preview-body">
+        <img id="receipt-preview-img" class="hidden" alt="תצוגת קבלה" />
+        <iframe id="receipt-preview-pdf" class="hidden" title="תצוגת PDF"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=57" defer></script>
 </body>
 </html>

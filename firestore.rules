@@ -86,6 +86,36 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow write: if false;
       }
+
+      // Batch receipt staging, dedup ledger & sync history (Admin SDK only)
+      match /receipt_batches/{batchId} {
+        allow read, write: if false;
+      }
+
+      match /receipt_ledger/{ledgerId} {
+        allow read, write: if false;
+      }
+
+      match /receipt_sync_runs/{runId} {
+        allow read, write: if false;
+      }
+
+      // PriceWatch Watchdog vendor price history, credits & reports (Admin SDK)
+      match /vendors/{vendorId} {
+        allow read, write: if false;
+
+        match /items/{itemId} {
+          allow read, write: if false;
+        }
+      }
+
+      match /watchdog_credits/{creditId} {
+        allow read, write: if false;
+      }
+
+      match /watchdog_reports/{reportId} {
+        allow read, write: if false;
+      }
     }
 
     // Family metadata & member UID list (writes restricted to Admin SDK)

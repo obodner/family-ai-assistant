@@ -58,6 +58,8 @@ export type AuditEvent =
   | "memory.deleted"
   | "memory.purged_all"
   | "drive.folder_provisioned"
+  | "receipt_batch.extracted"
+  | "receipt_batch.approved"
   | "drive.file_created"
   | "drive.file_updated"
   | "drive.picker_token_issued"
@@ -98,6 +100,17 @@ export interface AuditMetadata {
   resultCount?: number;
   attachedCount?: number;
   skippedCount?: number;
+  batchId?: string;
+  source?: string;
+  approvedCount?: number;
+  failedCount?: number;
+  summary?: {
+    total: number;
+    valid: number;
+    duplicate: number;
+    needsReview: number;
+    watchdogAlerts: number;
+  };
   operation?: string;
   durationMs?: number;
   inputTokens?: number;

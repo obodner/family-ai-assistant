@@ -74,6 +74,7 @@ export interface TurnTaskPayload {
   text: string;
   timestampMs: number;
   attachmentId?: string;
+  attachmentIds?: string[];
 }
 
 export interface ChatDeps extends MagicLinkDeps {
@@ -215,19 +216,27 @@ export async function handleChatPost(
     return;
   }
 
-  const {messageId, text, attachment} = parsed.data;
+  const {messageId, text} = parsed.data;
+  const attachmentsList =
+    parsed.data.attachments && parsed.data.attachments.length > 0 ?
+      parsed.data.attachments.slice(0, 5) :
+      parsed.data.attachment ?
+        [parsed.data.attachment] :
+        [];
+  const attachment = attachmentsList[0];
   let attachmentBytes = 0;
-  if (attachment) {
-    const rawBuf = Buffer.from(attachment.dataBase64, "base64");
-    attachmentBytes = rawBuf.byteLength;
-    if (attachmentBytes === 0) {
+  for (const att of attachmentsList) {
+    const rawBuf = Buffer.from(att.dataBase64, "base64");
+    const size = rawBuf.byteLength;
+    if (size === 0) {
       res.status(400).json({error: "Bad Request"});
       return;
     }
-    if (attachmentBytes > MAX_ATTACHMENT_BYTES) {
+    if (size > MAX_ATTACHMENT_BYTES) {
       res.status(413).json({error: "Payload Too Large"});
       return;
     }
+    attachmentBytes += size;
   }
 
   const msgRef = deps.db.collection("processed_messages").doc(messageId);
@@ -299,53 +308,57 @@ export async function handleChatPost(
     undefined;
 
   let attachmentId: string | undefined;
+  const attachmentIds: string[] = [];
   let nextActiveAttachment: ActiveAttachmentRef | null | undefined;
-  if (attachment) {
+  if (attachmentsList.length > 0) {
     if (prevActive?.id) {
       await deleteEphemeralAttachment(deps.db, prevActive.id).catch(
         () => undefined
       );
     }
-    attachmentId = crypto.randomUUID();
-    const attRef = deps.db
-      .collection("ephemeral_attachments")
-      .doc(attachmentId);
     const expiresAt = Timestamp.fromMillis(nowMs + EPHEMERAL_ATTACHMENT_TTL_MS);
-    const b64 = attachment.dataBase64;
-    if (b64.length <= ATTACHMENT_CHUNK_CHARS) {
-      const attDoc: EphemeralAttachmentDoc = {
-        userId: session.userId,
-        mimeType: attachment.mimeType,
-        dataBase64: b64,
-        byteSize: attachmentBytes,
-        createdAt: Timestamp.fromMillis(nowMs),
-        expiresAt,
-      };
-      await attRef.set(attDoc);
-    } else {
-      const chunks: string[] = [];
-      for (let i = 0; i < b64.length; i += ATTACHMENT_CHUNK_CHARS) {
-        chunks.push(b64.slice(i, i + ATTACHMENT_CHUNK_CHARS));
+    for (const att of attachmentsList) {
+      const id = crypto.randomUUID();
+      const attBytes = Buffer.from(att.dataBase64, "base64").byteLength;
+      const attRef = deps.db.collection("ephemeral_attachments").doc(id);
+      const b64 = att.dataBase64;
+      if (b64.length <= ATTACHMENT_CHUNK_CHARS) {
+        const attDoc: EphemeralAttachmentDoc = {
+          userId: session.userId,
+          mimeType: att.mimeType,
+          dataBase64: b64,
+          byteSize: attBytes,
+          createdAt: Timestamp.fromMillis(nowMs),
+          expiresAt,
+        };
+        await attRef.set(attDoc);
+      } else {
+        const chunks: string[] = [];
+        for (let i = 0; i < b64.length; i += ATTACHMENT_CHUNK_CHARS) {
+          chunks.push(b64.slice(i, i + ATTACHMENT_CHUNK_CHARS));
+        }
+        const attDoc: EphemeralAttachmentDoc = {
+          userId: session.userId,
+          mimeType: att.mimeType,
+          dataBase64: "",
+          chunkCount: chunks.length,
+          byteSize: attBytes,
+          createdAt: Timestamp.fromMillis(nowMs),
+          expiresAt,
+        };
+        await attRef.set(attDoc);
+        await Promise.all(
+          chunks.map((data, idx) =>
+            attRef.collection("chunks").doc(String(idx)).set({data})
+          )
+        );
       }
-      const attDoc: EphemeralAttachmentDoc = {
-        userId: session.userId,
-        mimeType: attachment.mimeType,
-        dataBase64: "",
-        chunkCount: chunks.length,
-        byteSize: attachmentBytes,
-        createdAt: Timestamp.fromMillis(nowMs),
-        expiresAt,
-      };
-      await attRef.set(attDoc);
-      await Promise.all(
-        chunks.map((data, idx) =>
-          attRef.collection("chunks").doc(String(idx)).set({data})
-        )
-      );
+      attachmentIds.push(id);
     }
+    attachmentId = attachmentIds[0];
     nextActiveAttachment = {
       id: attachmentId,
-      mimeType: attachment.mimeType,
+      mimeType: attachmentsList[0].mimeType,
       expiresAt,
     };
   } else if (prevActive?.id && prevActive.expiresAt) {
@@ -372,9 +385,14 @@ export async function handleChatPost(
     }
   }
 
-  const savedUserText = attachment ?
-    (text ? `[קובץ מצורף] ${text}` : "[קובץ מצורף]") :
-    text;
+  const attPrefix =
+    attachmentsList.length > 1 ?
+      `[${attachmentsList.length} קבצים מצורפים]` :
+      "[קובץ מצורף]";
+  const savedUserText =
+    attachmentsList.length > 0 ?
+      (text ? `${attPrefix} ${text}` : attPrefix) :
+      text;
 
   // Persist user message immediately so page refreshes never lose it
   const existing = sSnap.exists ?
@@ -403,6 +421,7 @@ export async function handleChatPost(
     text: savedUserText,
     timestampMs: nowMs,
     ...(attachmentId ? {attachmentId} : {}),
+    ...(attachmentIds.length > 0 ? {attachmentIds} : {}),
   });
 
   logAction("chat.message.enqueued", {
@@ -1161,17 +1180,23 @@ export async function processAssistantTurn(
     const msgDocRef = payload.messageId ?
       deps.db.collection("processed_messages").doc(payload.messageId) :
       null;
-    const attDocRef = payload.attachmentId ?
-      deps.db.collection("ephemeral_attachments").doc(payload.attachmentId) :
-      null;
-    const [userSnap, prefSnap, secretSnap, sessionSnap, msgSnap, attSnap] =
+    const attIds =
+      payload.attachmentIds && payload.attachmentIds.length > 0 ?
+        payload.attachmentIds.slice(0, 5) :
+        payload.attachmentId ?
+          [payload.attachmentId] :
+          [];
+    const attDocRefs = attIds.map((id) =>
+      deps.db.collection("ephemeral_attachments").doc(id)
+    );
+    const [userSnap, prefSnap, secretSnap, sessionSnap, msgSnap, ...attSnaps] =
       await Promise.all([
         userRef.get(),
         userRef.collection("config").doc("preferences").get(),
         userRef.collection("secrets").doc("google_oauth").get(),
         userRef.collection("sessions").doc("active").get(),
         msgDocRef ? msgDocRef.get() : Promise.resolve(null),
-        attDocRef ? attDocRef.get() : Promise.resolve(null),
+        ...attDocRefs.map((ref) => ref.get()),
       ]);
 
     if (msgSnap && msgSnap.exists && msgSnap.data()?.completedAt) {
@@ -1182,33 +1207,36 @@ export async function processAssistantTurn(
       return "";
     }
 
-    const attData = attSnap && attSnap.exists ?
-      (attSnap.data() as EphemeralAttachmentDoc) :
-      null;
-    const attNotExpired =
-      attData &&
-      (!attData.expiresAt || attData.expiresAt.toMillis() > nowMs);
-    let attachmentBase64 = attNotExpired ? (attData.dataBase64 ?? "") : "";
-    if (
-      attNotExpired &&
-      attDocRef &&
-      attData.chunkCount &&
-      attData.chunkCount > 0
-    ) {
-      attachmentChunkCount = attData.chunkCount;
-      const chunkSnaps = await Promise.all(
-        Array.from({length: attData.chunkCount}, (_, idx) =>
-          attDocRef.collection("chunks").doc(String(idx)).get()
-        )
-      );
-      attachmentBase64 = chunkSnaps
-        .map((s) => (s.data()?.data as string | undefined) ?? "")
-        .join("");
+    let attData: EphemeralAttachmentDoc | null = null;
+    const attachmentParts: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < attSnaps.length; i++) {
+      const aSnap = attSnaps[i];
+      const aRef = attDocRefs[i];
+      const aData = aSnap && aSnap.exists ?
+        (aSnap.data() as EphemeralAttachmentDoc) :
+        null;
+      const notExpired =
+        aData && (!aData.expiresAt || aData.expiresAt.toMillis() > nowMs);
+      if (!notExpired || aData.userId !== userId) continue;
+      if (!attData) attData = aData;
+
+      let b64 = aData.dataBase64 ?? "";
+      if (aData.chunkCount && aData.chunkCount > 0) {
+        attachmentChunkCount += aData.chunkCount;
+        const chunkSnaps = await Promise.all(
+          Array.from({length: aData.chunkCount}, (_, idx) =>
+            aRef.collection("chunks").doc(String(idx)).get()
+          )
+        );
+        b64 = chunkSnaps
+          .map((s) => (s.data()?.data as string | undefined) ?? "")
+          .join("");
+      }
+      if (b64) {
+        const parts = await buildAttachmentParts(aData.mimeType, b64);
+        attachmentParts.push(...parts);
+      }
     }
-    const attachmentParts =
-      attNotExpired && attData.userId === userId && attachmentBase64 ?
-        await buildAttachmentParts(attData.mimeType, attachmentBase64) :
-        [];
 
     const profile: Partial<UserProfile> & {displayName: string} =
       (userSnap.data() as UserProfile | undefined) ?? {

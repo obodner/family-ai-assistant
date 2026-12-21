@@ -1,13 +1,13 @@
-import express, { Request as ExpressRequest, Response } from "express";
-import { getApps, initializeApp } from "firebase-admin/app";
-import { Firestore, getFirestore } from "firebase-admin/firestore";
+import express, {Request as ExpressRequest, Response} from "express";
+import {getApps, initializeApp} from "firebase-admin/app";
+import {Firestore, getFirestore} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
-import { defineSecret } from "firebase-functions/params";
-import { onDocumentUpdated } from "firebase-functions/v2/firestore";
-import { onRequest, Request } from "firebase-functions/v2/https";
-import { onSchedule } from "firebase-functions/v2/scheduler";
-import { onTaskDispatched } from "firebase-functions/v2/tasks";
-import { getFunctions } from "firebase-admin/functions";
+import {defineSecret} from "firebase-functions/params";
+import {onDocumentUpdated} from "firebase-functions/v2/firestore";
+import {onRequest, Request} from "firebase-functions/v2/https";
+import {onSchedule} from "firebase-functions/v2/scheduler";
+import {onTaskDispatched} from "firebase-functions/v2/tasks";
+import {getFunctions} from "firebase-admin/functions";
 import {
   Family,
   GoogleOAuthSecret,
@@ -16,8 +16,8 @@ import {
   UserPreferences,
   UserProfile,
 } from "../types/schema.js";
-import { logAction } from "../utils/auditLog.js";
-import { sanitizeError } from "../utils/sanitize.js";
+import {logAction} from "../utils/auditLog.js";
+import {sanitizeError} from "../utils/sanitize.js";
 import {
   getAllowedOrigins,
   GoogleSignInDeps,
@@ -75,7 +75,7 @@ import {
   RoutineTaskPayload,
   runRoutineSchedulerTick,
 } from "./routines.js";
-import { handleVoiceTranscribe, VoiceDeps } from "./voice.js";
+import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
 import {
   handleGetTrace,
   handleGetTraceSourcePreview,
@@ -99,6 +99,27 @@ import {
   handleOAuthStart,
   OAuthDeps,
 } from "./oauth.js";
+import {
+  handleApproveReceiptBatch,
+  handleCancelReceiptBatch,
+  handleCreateReceiptBatch,
+  handleGetPendingBatchCount,
+  handleGetReceiptBatch,
+  handleListPendingBatches,
+  handleListReceiptSyncRuns,
+  handlePreviewReceiptBatchItem,
+  handleRunReceiptSyncNow,
+  processReceiptBatch,
+  ReceiptBatchApiDeps,
+  ReceiptBatchTaskPayload,
+  runReceiptRoutineSchedulerTick,
+} from "./receiptBatches.js";
+import {
+  handleListWatchdogCredits,
+  handleUpdateWatchdogCreditStatus,
+  handleWatchdogDisputeDraft,
+  WatchdogApiDeps,
+} from "./watchdog.js";
 
 export const googleOAuthClientId = defineSecret("GOOGLE_OAUTH_CLIENT_ID");
 export const googleOAuthClientSecret = defineSecret(
@@ -148,13 +169,13 @@ export async function handleGetPreferences(
   deps: MagicLinkDeps
 ): Promise<void> {
   if (req.method !== "GET") {
-    res.status(405).json({ error: "Method Not Allowed" });
+    res.status(405).json({error: "Method Not Allowed"});
     return;
   }
 
   const session = await resolveSession(req, deps);
   if (!session) {
-    res.status(401).json({ error: "Unauthorized" });
+    res.status(401).json({error: "Unauthorized"});
     return;
   }
 
@@ -166,7 +187,7 @@ export async function handleGetPreferences(
   ]);
 
   if (!userSnap.exists) {
-    res.status(404).json({ error: "User not found" });
+    res.status(404).json({error: "User not found"});
     return;
   }
 
@@ -183,13 +204,13 @@ export async function handleGetPreferences(
   const grantedCal = granted.has(
     "https://www.googleapis.com/auth/calendar.events"
   ) ? "act" : (granted.has(
-    "https://www.googleapis.com/auth/calendar.readonly"
-  ) ? "read" : "off");
+      "https://www.googleapis.com/auth/calendar.readonly"
+    ) ? "read" : "off");
   const grantedTasks = granted.has(
     "https://www.googleapis.com/auth/tasks"
   ) ? "act" : (granted.has(
-    "https://www.googleapis.com/auth/tasks.readonly"
-  ) ? "read" : "off");
+      "https://www.googleapis.com/auth/tasks.readonly"
+    ) ? "read" : "off");
   const grantedDrive = granted.has(DRIVE_FILE_SCOPE) ? "act" : "off";
 
   const gmailLevel = prefs.gmailLevel ?? (prefs.gmailEnabled ? "read" : "off");
@@ -225,6 +246,17 @@ export async function handleGetPreferences(
       expensesSheetTabName: prefs.expensesSheetTabName ?? null,
       expensesReceiptsFolderId: prefs.expensesReceiptsFolderId ?? null,
       expensesReceiptsFolderName: prefs.expensesReceiptsFolderName ?? null,
+      receiptRoutineEnabled: prefs.receiptRoutineEnabled ?? false,
+      receiptRoutineFrequency: prefs.receiptRoutineFrequency ?? "weekly",
+      receiptRoutineDay: prefs.receiptRoutineDay ?? 0,
+      receiptRoutineTime: prefs.receiptRoutineTime ?? "09:00",
+      receiptSourceFolderId: prefs.receiptSourceFolderId ?? null,
+      receiptSourceFolderName: prefs.receiptSourceFolderName ?? null,
+      receiptLastSyncMs: prefs.receiptLastSyncMs ?? null,
+      watchdogEnabled: prefs.watchdogEnabled ?? true,
+      watchdogDriftPct: prefs.watchdogDriftPct ?? 3,
+      watchdogDriftAbs: prefs.watchdogDriftAbs ?? 10,
+      watchdogVatRate: prefs.watchdogVatRate ?? 0.18,
       voiceEnabled: prefs.voiceEnabled ?? true,
       memoryEnabled: prefs.memoryEnabled ?? true,
       blackBoxEnabled: prefs.blackBoxEnabled ?? true,
@@ -251,24 +283,24 @@ export async function handleUpdatePreferences(
   deps: MagicLinkDeps
 ): Promise<void> {
   if (req.method !== "POST") {
-    res.status(405).json({ error: "Method Not Allowed" });
+    res.status(405).json({error: "Method Not Allowed"});
     return;
   }
 
   if (!verifyAllowedOrigin(req, getAllowedOrigins(deps))) {
-    res.status(403).json({ error: "Forbidden" });
+    res.status(403).json({error: "Forbidden"});
     return;
   }
 
   const session = await resolveSession(req, deps);
   if (!session) {
-    res.status(401).json({ error: "Unauthorized" });
+    res.status(401).json({error: "Unauthorized"});
     return;
   }
 
   const parsed = UpdatePreferencesRequestSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: "Bad Request" });
+    res.status(400).json({error: "Bad Request"});
     return;
   }
 
@@ -325,19 +357,19 @@ export async function handleUpdatePreferences(
     | undefined;
   if (parsed.data.expensesSheetId !== undefined) {
     if (parsed.data.expensesSheetId === null) {
-      expensesSheetUpdate = { expensesSheetId: null, expensesSheetName: null };
+      expensesSheetUpdate = {expensesSheetId: null, expensesSheetName: null};
     } else {
       const sheetSnap = await userRef
         .collection("drive_files")
         .doc(parsed.data.expensesSheetId)
         .get();
       if (!sheetSnap.exists) {
-        res.status(400).json({ error: "Invalid expensesSheetId" });
+        res.status(400).json({error: "Invalid expensesSheetId"});
         return;
       }
       const sheetDoc = sheetSnap.data() as UserDriveFileDoc;
       if (sheetDoc.fileType !== "sheet") {
-        res.status(400).json({ error: "Expenses target must be a Google Sheet" });
+        res.status(400).json({error: "Expenses target must be a Google Sheet"});
         return;
       }
       expensesSheetUpdate = {
@@ -358,30 +390,60 @@ export async function handleUpdatePreferences(
     driveLevel,
     ...(expensesSheetUpdate ?? {}),
     ...(parsed.data.expensesSheetTabName !== undefined ?
-      { expensesSheetTabName: parsed.data.expensesSheetTabName } :
+      {expensesSheetTabName: parsed.data.expensesSheetTabName} :
+      {}),
+    ...(parsed.data.receiptRoutineEnabled !== undefined ?
+      {receiptRoutineEnabled: parsed.data.receiptRoutineEnabled} :
+      {}),
+    ...(parsed.data.receiptRoutineFrequency !== undefined ?
+      {receiptRoutineFrequency: parsed.data.receiptRoutineFrequency} :
+      {}),
+    ...(parsed.data.receiptRoutineDay !== undefined ?
+      {receiptRoutineDay: parsed.data.receiptRoutineDay} :
+      {}),
+    ...(parsed.data.receiptRoutineTime !== undefined ?
+      {receiptRoutineTime: parsed.data.receiptRoutineTime} :
+      {}),
+    ...(parsed.data.receiptSourceFolderId !== undefined ?
+      {receiptSourceFolderId: parsed.data.receiptSourceFolderId} :
+      {}),
+    ...(parsed.data.receiptSourceFolderName !== undefined ?
+      {receiptSourceFolderName: parsed.data.receiptSourceFolderName} :
+      {}),
+    ...(parsed.data.watchdogEnabled !== undefined ?
+      {watchdogEnabled: parsed.data.watchdogEnabled} :
+      {}),
+    ...(parsed.data.watchdogDriftPct !== undefined ?
+      {watchdogDriftPct: parsed.data.watchdogDriftPct} :
+      {}),
+    ...(parsed.data.watchdogDriftAbs !== undefined ?
+      {watchdogDriftAbs: parsed.data.watchdogDriftAbs} :
+      {}),
+    ...(parsed.data.watchdogVatRate !== undefined ?
+      {watchdogVatRate: parsed.data.watchdogVatRate} :
       {}),
     ...(parsed.data.voiceEnabled !== undefined ?
-      { voiceEnabled: parsed.data.voiceEnabled } :
+      {voiceEnabled: parsed.data.voiceEnabled} :
       {}),
     ...(parsed.data.memoryEnabled !== undefined ?
-      { memoryEnabled: parsed.data.memoryEnabled } :
+      {memoryEnabled: parsed.data.memoryEnabled} :
       {}),
     ...(parsed.data.blackBoxEnabled !== undefined ?
-      { blackBoxEnabled: parsed.data.blackBoxEnabled } :
+      {blackBoxEnabled: parsed.data.blackBoxEnabled} :
       {}),
     ...(parsed.data.chatRetentionDays !== undefined ?
-      { chatRetentionDays: parsed.data.chatRetentionDays } :
+      {chatRetentionDays: parsed.data.chatRetentionDays} :
       {}),
     familySharedEnabled: parsed.data.familySharedEnabled,
     ...(parsed.data.systemPromptCustom !== undefined ?
-      { systemPromptCustom: parsed.data.systemPromptCustom } :
+      {systemPromptCustom: parsed.data.systemPromptCustom} :
       {}),
   };
 
   await userRef
     .collection("config")
     .doc("preferences")
-    .set(sanitizedPrefs, { merge: true });
+    .set(sanitizedPrefs, {merge: true});
 
   logAction("prefs.updated", {
     userId: session.userId,
@@ -394,7 +456,7 @@ export async function handleUpdatePreferences(
     },
   });
 
-  res.status(200).json({ status: "updated", preferences: sanitizedPrefs });
+  res.status(200).json({status: "updated", preferences: sanitizedPrefs});
 }
 
 export type AssistantAppDeps = OAuthDeps &
@@ -405,7 +467,9 @@ export type AssistantAppDeps = OAuthDeps &
   TraceApiDeps &
   VoiceDeps &
   ResearchApiDeps &
-  RoutineApiDeps;
+  RoutineApiDeps &
+  ReceiptBatchApiDeps &
+  WatchdogApiDeps;
 
 /**
  * Builds the Express application for /assistant/** routes.
@@ -416,7 +480,7 @@ export function createAssistantApp(
   getDeps: () => AssistantAppDeps
 ): express.Express {
   const app = express();
-  app.use(express.json({ limit: "15mb" }));
+  app.use(express.json({limit: "15mb"}));
 
   const wrap = (
     fn: (
@@ -431,14 +495,14 @@ export function createAssistantApp(
       } catch (err) {
         logger.error("Unhandled assistantApi error", sanitizeError(err));
         if (!res.headersSent) {
-          res.status(500).json({ error: "Internal Server Error" });
+          res.status(500).json({error: "Internal Server Error"});
         }
       }
     };
   };
 
   app.get("/assistant/api/auth/config", wrap(async (_req, res, deps) => {
-    res.status(200).json({ googleClientId: deps.clientId });
+    res.status(200).json({googleClientId: deps.clientId});
   }));
   app.post("/assistant/auth/verify", wrap(handleVerifyMagicLink));
   app.post("/assistant/auth/google", wrap(handleGoogleSignIn));
@@ -539,6 +603,61 @@ export function createAssistantApp(
     )(req, res)
   );
   app.get("/assistant/api/routines", wrap(handleListRoutines));
+  app.post("/assistant/api/receipts/batch", wrap(handleCreateReceiptBatch));
+  app.get(
+    "/assistant/api/receipts/batches/pending",
+    wrap(handleListPendingBatches)
+  );
+  app.get(
+    "/assistant/api/receipts/batches/pending-count",
+    wrap(handleGetPendingBatchCount)
+  );
+  app.get(
+    "/assistant/api/receipts/batches/:batchId",
+    (req, res) => wrap((r, s, d) =>
+      handleGetReceiptBatch(r, s, d, req.params.batchId)
+    )(req, res)
+  );
+  app.get(
+    "/assistant/api/receipts/batches/:batchId/items/:itemId/preview",
+    (req, res) => wrap((r, s, d) =>
+      handlePreviewReceiptBatchItem(
+        r,
+        s,
+        d,
+        req.params.batchId,
+        req.params.itemId
+      )
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/receipts/batches/:batchId/approve",
+    (req, res) => wrap((r, s, d) =>
+      handleApproveReceiptBatch(r, s, d, req.params.batchId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/receipts/batches/:batchId/cancel",
+    (req, res) => wrap((r, s, d) =>
+      handleCancelReceiptBatch(r, s, d, req.params.batchId)
+    )(req, res)
+  );
+  app.post("/assistant/api/receipts/sync/run", wrap(handleRunReceiptSyncNow));
+  app.get("/assistant/api/receipts/sync/runs", wrap(handleListReceiptSyncRuns));
+  app.post(
+    "/assistant/api/watchdog/dispute-draft",
+    wrap(handleWatchdogDisputeDraft)
+  );
+  app.get(
+    "/assistant/api/watchdog/credits",
+    wrap(handleListWatchdogCredits)
+  );
+  app.post(
+    "/assistant/api/watchdog/credits/:creditId/status",
+    (req, res) => wrap((r, s, d) =>
+      handleUpdateWatchdogCreditStatus(r, s, d, req.params.creditId)
+    )(req, res)
+  );
   app.patch(
     "/assistant/api/routines/:routineId",
     (req, res) => wrap((r, s, d) =>
@@ -572,10 +691,10 @@ export function createAssistantApp(
   app.get("/assistant/api/push/vapid-key", wrap(async (req, res, deps) => {
     const session = await resolveSession(req, deps);
     if (!session) {
-      res.status(401).json({ error: "Unauthorized" });
+      res.status(401).json({error: "Unauthorized"});
       return;
     }
-    res.status(200).json({ publicKey: process.env.VAPID_PUBLIC_KEY || "" });
+    res.status(200).json({publicKey: process.env.VAPID_PUBLIC_KEY || ""});
   }));
   app.post("/assistant/api/push/subscribe", wrap(handlePushSubscribe));
   app.get("/assistant/oauth/start", wrap(handleOAuthStart));
@@ -611,7 +730,7 @@ const assistantApp = createAssistantApp(() => {
       });
       const p = ticket.getPayload();
       return p ?
-        { email: p.email, emailVerified: p.email_verified, sub: p.sub } :
+        {email: p.email, emailVerified: p.email_verified, sub: p.sub} :
         null;
     },
     enqueueTurn: async (payload: TurnTaskPayload) => {
@@ -629,6 +748,12 @@ const assistantApp = createAssistantApp(() => {
     enqueueRoutineRun: async (payload: RoutineTaskPayload) => {
       const queue = getFunctions().taskQueue(
         "locations/europe-west1/functions/processRoutineRunTask"
+      );
+      await queue.enqueue(payload);
+    },
+    enqueueReceiptBatch: async (payload: ReceiptBatchTaskPayload) => {
+      const queue = getFunctions().taskQueue(
+        "locations/europe-west1/functions/processReceiptBatchTask"
       );
       await queue.enqueue(payload);
     },
@@ -684,7 +809,7 @@ export const onFamilyMemberRemoved = onDocumentUpdated(
     for (const userId of removed) {
       await disconnectUserGoogleAccount(deps, userId, true);
       await purgeAllUserMemories(deps.db, userId);
-      logAction("family.member_removed", { userId });
+      logAction("family.member_removed", {userId});
     }
   }
 );
@@ -697,8 +822,8 @@ export const processAssistantTurnTask = onTaskDispatched(
     region: "europe-west1",
     memory: "512MiB",
     timeoutSeconds: 300,
-    retryConfig: { maxAttempts: 1, minBackoffSeconds: 5 },
-    rateLimits: { maxConcurrentDispatches: 20 },
+    retryConfig: {maxAttempts: 1, minBackoffSeconds: 5},
+    rateLimits: {maxConcurrentDispatches: 20},
     secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
   },
   async (req) => {
@@ -727,8 +852,8 @@ export const processResearchJobTask = onTaskDispatched(
     region: "europe-west1",
     memory: "512MiB",
     timeoutSeconds: 200,
-    retryConfig: { maxAttempts: 2, minBackoffSeconds: 10 },
-    rateLimits: { maxConcurrentDispatches: 10 },
+    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 10},
     secrets: [vapidPrivateKey],
   },
   async (req) => {
@@ -748,16 +873,19 @@ export const processResearchJobTask = onTaskDispatched(
 );
 
 /**
- * Cloud Scheduler tick every 5 minutes to enqueue due user routines.
+ * Cloud Scheduler tick every 5 minutes to enqueue due user routines
+ * and due receipts folder-sync routines.
  */
 export const routineSchedulerTick = onSchedule(
   {
     schedule: "every 5 minutes",
     region: "europe-west1",
+    secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
   },
   async () => {
+    const db = getDefaultFirestore();
     await runRoutineSchedulerTick({
-      db: getDefaultFirestore(),
+      db,
       enqueueRoutineRun: async (payload: RoutineTaskPayload) => {
         const queue = getFunctions().taskQueue(
           "locations/europe-west1/functions/processRoutineRunTask"
@@ -765,6 +893,50 @@ export const routineSchedulerTick = onSchedule(
         await queue.enqueue(payload);
       },
     });
+    const privKey = vapidPrivateKey.value();
+    await runReceiptRoutineSchedulerTick({
+      db,
+      projectId: process.env.GCLOUD_PROJECT || "familyai-assistant",
+      clientId: googleOAuthClientId.value(),
+      clientSecret: googleOAuthClientSecret.value(),
+      sendWebPush: (sub, pushPayload) =>
+        sendDefaultWebPush(sub, pushPayload, privKey),
+      enqueueReceiptBatch: async (payload: ReceiptBatchTaskPayload) => {
+        const queue = getFunctions().taskQueue(
+          "locations/europe-west1/functions/processReceiptBatchTask"
+        );
+        await queue.enqueue(payload);
+      },
+    });
+  }
+);
+
+/**
+ * Cloud Tasks worker executing batch receipt extraction & dedup checks.
+ */
+export const processReceiptBatchTask = onTaskDispatched(
+  {
+    region: "europe-west1",
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 10},
+    secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
+  },
+  async (req) => {
+    const payload = req.data as ReceiptBatchTaskPayload;
+    const privKey = vapidPrivateKey.value();
+    await processReceiptBatch(
+      {
+        db: getDefaultFirestore(),
+        projectId: process.env.GCLOUD_PROJECT || "familyai-assistant",
+        clientId: googleOAuthClientId.value(),
+        clientSecret: googleOAuthClientSecret.value(),
+        sendWebPush: (sub, pushPayload) =>
+          sendDefaultWebPush(sub, pushPayload, privKey),
+      },
+      payload
+    );
   }
 );
 
@@ -776,8 +948,8 @@ export const processRoutineRunTask = onTaskDispatched(
     region: "europe-west1",
     memory: "512MiB",
     timeoutSeconds: 180,
-    retryConfig: { maxAttempts: 2, minBackoffSeconds: 10 },
-    rateLimits: { maxConcurrentDispatches: 15 },
+    retryConfig: {maxAttempts: 2, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 15},
     secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
   },
   async (req) => {

@@ -26,6 +26,7 @@ import {
   DRIVE_FILE_SCOPE,
   ensureWorkspaceFolder,
 } from "./drive.js";
+import {ensureDefaultDailyTasksRoutine} from "./routines.js";
 import {
   getAllowedOrigins,
   isRecentAuth,
@@ -475,6 +476,15 @@ export async function handleOAuthCallback(
       );
     }
   }
+
+  // Seed default daily tasks routine on Google connect (best-effort)
+  await ensureDefaultDailyTasksRoutine(deps.db, session.userId, nowMs).catch(
+    (err) =>
+      logger.warn(
+        "Best-effort default routine seeding failed",
+        {userId: session.userId, ...sanitizeError(err)}
+      )
+  );
 
   if (deps.sendWhatsAppMessage) {
     await deps.sendWhatsAppMessage(

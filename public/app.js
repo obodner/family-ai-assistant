@@ -9,6 +9,731 @@
   const tabChat = document.getElementById("tab-chat");
   const tabDocs = document.getElementById("tab-docs");
   const tabSettings = document.getElementById("tab-settings");
+  const navMenuBadge = document.getElementById("nav-menu-badge");
+  const navUpdateDot = document.getElementById("nav-update-dot");
+  const navRefreshBtn = document.getElementById("nav-refresh-btn");
+  const navRefreshBadge = document.getElementById("nav-refresh-badge");
+  const updateBanner = document.getElementById("update-banner");
+  const tabChatBadge = document.getElementById("tab-chat-badge");
+
+  function extractAssetVersion(htmlText) {
+    const cssMatch = htmlText.match(/styles\.css\?v=([^"'&\s>]+)/);
+    const jsMatch = htmlText.match(/app\.js\?v=([^"'&\s>]+)/);
+    return `${cssMatch ? cssMatch[1] : ""}|${jsMatch ? jsMatch[1] : ""}`;
+  }
+
+  function getCurrentAssetVersion() {
+    const cssLink = document.querySelector('link[href*="/styles.css"]');
+    const jsScript = document.querySelector('script[src*="/app.js"]');
+    const cssHref = cssLink ? cssLink.getAttribute("href") || "" : "";
+    const jsSrc = jsScript ? jsScript.getAttribute("src") || "" : "";
+    return extractAssetVersion(`${cssHref} ${jsSrc}`);
+  }
+
+  function showUpdateAvailable() {
+    if (navUpdateDot) navUpdateDot.classList.remove("hidden");
+    if (navRefreshBadge) navRefreshBadge.classList.remove("hidden");
+    if (navRefreshBtn) navRefreshBtn.classList.add("update-available");
+    if (updateBanner) updateBanner.classList.remove("hidden");
+  }
+
+  const currentAssetVersion = getCurrentAssetVersion();
+  let updateCheckInFlight = false;
+
+  async function checkForAppUpdate() {
+    if (updateCheckInFlight) return;
+    updateCheckInFlight = true;
+    try {
+      const res = await fetch(`/index.html?_=${Date.now()}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!res.ok) return;
+      const html = await res.text();
+      const latestVersion = extractAssetVersion(html);
+      if (
+        latestVersion &&
+        latestVersion !== "|" &&
+        currentAssetVersion &&
+        latestVersion !== currentAssetVersion
+      ) {
+        showUpdateAvailable();
+      }
+    } catch (_err) {
+      // ignore transient network errors
+    } finally {
+      updateCheckInFlight = false;
+    }
+  }
+
+  function triggerAppReload() {
+    window.location.reload();
+  }
+
+  if (navRefreshBtn) {
+    navRefreshBtn.addEventListener("click", triggerAppReload);
+  }
+  if (updateBanner) {
+    updateBanner.addEventListener("click", triggerAppReload);
+  }
+  const receiptBatchesPanel = document.getElementById("receipt-batches-panel");
+  const batchQueueBar = document.getElementById("batch-queue-bar");
+  const batchQueueChips = document.getElementById("batch-queue-chips");
+  const batchQueueCount = document.getElementById("batch-queue-count");
+  const batchQueueClearBtn = document.getElementById("batch-queue-clear-btn");
+  const batchQueueChatBtn = document.getElementById("batch-queue-chat-btn");
+  const batchQueueUploadBtn = document.getElementById("batch-queue-upload-btn");
+  const receiptRoutineEnabled = document.getElementById(
+    "receipt-routine-enabled"
+  );
+  const receiptRoutineFrequency = document.getElementById(
+    "receipt-routine-frequency"
+  );
+  const receiptRoutineDay = document.getElementById("receipt-routine-day");
+  const receiptRoutineTime = document.getElementById("receipt-routine-time");
+  const receiptSyncNowBtn = document.getElementById("receipt-sync-now-btn");
+  const receiptSyncRunsSection = document.getElementById(
+    "receipt-sync-runs-section"
+  );
+  const receiptSyncRunsList = document.getElementById("receipt-sync-runs-list");
+  const watchdogEnabledEl = document.getElementById("watchdog-enabled");
+  const watchdogDriftPctEl = document.getElementById("watchdog-drift-pct");
+  const watchdogDriftAbsEl = document.getElementById("watchdog-drift-abs");
+  const watchdogVatPctEl = document.getElementById("watchdog-vat-pct");
+  const receiptPreviewModal = document.getElementById("receipt-preview-modal");
+  const receiptPreviewTitle = document.getElementById("receipt-preview-title");
+  const receiptPreviewImg = document.getElementById("receipt-preview-img");
+  const receiptPreviewPdf = document.getElementById("receipt-preview-pdf");
+  const receiptPreviewClose = document.getElementById("receipt-preview-close");
+
+  function closeReceiptPreviewModal() {
+    if (!receiptPreviewModal) return;
+    receiptPreviewModal.classList.add("hidden");
+    if (receiptPreviewImg) {
+      receiptPreviewImg.src = "";
+      receiptPreviewImg.classList.add("hidden");
+    }
+    if (receiptPreviewPdf) {
+      receiptPreviewPdf.src = "about:blank";
+      receiptPreviewPdf.classList.add("hidden");
+    }
+  }
+
+  function openReceiptPreviewModal(url, title, mimeType) {
+    if (!receiptPreviewModal) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (receiptPreviewTitle) receiptPreviewTitle.textContent = title || "קבלה";
+    const isPdf = (mimeType || "").includes("pdf");
+    if (isPdf && receiptPreviewPdf) {
+      if (receiptPreviewImg) receiptPreviewImg.classList.add("hidden");
+      receiptPreviewPdf.src = url;
+      receiptPreviewPdf.classList.remove("hidden");
+    } else if (receiptPreviewImg) {
+      if (receiptPreviewPdf) receiptPreviewPdf.classList.add("hidden");
+      receiptPreviewImg.src = url;
+      receiptPreviewImg.classList.remove("hidden");
+    }
+    receiptPreviewModal.classList.remove("hidden");
+  }
+
+  if (receiptPreviewClose) {
+    receiptPreviewClose.addEventListener("click", closeReceiptPreviewModal);
+  }
+  if (receiptPreviewModal) {
+    receiptPreviewModal.addEventListener("click", (ev) => {
+      if (ev.target === receiptPreviewModal) closeReceiptPreviewModal();
+    });
+  }
+  document.addEventListener("keydown", (ev) => {
+    if (
+      ev.key === "Escape" &&
+      receiptPreviewModal &&
+      !receiptPreviewModal.classList.contains("hidden")
+    ) {
+      closeReceiptPreviewModal();
+    }
+  });
+
+  const MAX_CHAT_BATCH_FILES = 10;
+  let queuedBatchFiles = [];
+  let batchPollTimer = null;
+
+  function updatePendingBatchBadges(count) {
+    const num = Number(count) || 0;
+    const label = num > 99 ? "99+" : String(num);
+    if (navMenuBadge) {
+      navMenuBadge.textContent = label;
+      navMenuBadge.classList.toggle("hidden", num <= 0);
+    }
+    if (tabChatBadge) {
+      tabChatBadge.textContent = label;
+      tabChatBadge.classList.toggle("hidden", num <= 0);
+    }
+  }
+
+  function populateRoutineDayOptions(freq, selectedVal) {
+    if (!receiptRoutineDay) return;
+    receiptRoutineDay.textContent = "";
+    if (freq === "daily") {
+      receiptRoutineDay.classList.add("hidden");
+      return;
+    }
+    receiptRoutineDay.classList.remove("hidden");
+    if (freq === "weekly") {
+      const days = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"];
+      days.forEach((label, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `יום ${label}`;
+        if (Number(selectedVal) === idx) opt.selected = true;
+        receiptRoutineDay.appendChild(opt);
+      });
+    } else {
+      for (let d = 1; d <= 28; d++) {
+        const opt = document.createElement("option");
+        opt.value = String(d);
+        opt.textContent = `ב-${d} לחודש`;
+        if (Number(selectedVal) === d) opt.selected = true;
+        receiptRoutineDay.appendChild(opt);
+      }
+    }
+  }
+
+  function renderBatchQueue() {
+    if (!batchQueueBar || !batchQueueChips || !batchQueueCount) return;
+    if (queuedBatchFiles.length === 0) {
+      batchQueueBar.classList.add("hidden");
+      batchQueueChips.textContent = "";
+      return;
+    }
+    batchQueueBar.classList.remove("hidden");
+    batchQueueChips.textContent = "";
+    queuedBatchFiles.forEach((file, idx) => {
+      const chip = document.createElement("div");
+      chip.className = "batch-queue-chip";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "batch-queue-chip-name";
+      nameSpan.textContent = file.name;
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.textContent = "✕";
+      rmBtn.addEventListener("click", () => {
+        queuedBatchFiles.splice(idx, 1);
+        renderBatchQueue();
+      });
+      chip.appendChild(nameSpan);
+      chip.appendChild(rmBtn);
+      batchQueueChips.appendChild(chip);
+    });
+    batchQueueCount.textContent =
+      `${queuedBatchFiles.length}/${MAX_CHAT_BATCH_FILES} קבצים מוכנים`;
+    if (batchQueueUploadBtn) {
+      batchQueueUploadBtn.textContent =
+        `🧾 כקבלות (${queuedBatchFiles.length})`;
+    }
+    if (batchQueueChatBtn) {
+      const chatCount = Math.min(queuedBatchFiles.length, 5);
+      batchQueueChatBtn.textContent =
+        queuedBatchFiles.length > 5 ?
+          `💬 לצ׳אט (5 ראשונים)` :
+          `💬 לצ׳אט (${chatCount})`;
+    }
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const str = String(reader.result || "");
+        const commaIdx = str.indexOf(",");
+        resolve(commaIdx >= 0 ? str.slice(commaIdx + 1) : str);
+      };
+      reader.onerror = () => reject(new Error("FILE_READ_FAILED"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function refreshPendingBatches() {
+    try {
+      const res = await fetch("/assistant/api/receipts/batches/pending", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const batches = Array.isArray(data.batches) ? data.batches : [];
+      updatePendingBatchBadges(batches.length);
+      renderReceiptBatches(batches);
+      const anyExtracting = batches.some((b) => b.status === "extracting");
+      if (anyExtracting && !batchPollTimer) {
+        batchPollTimer = setTimeout(() => {
+          batchPollTimer = null;
+          refreshPendingBatches();
+        }, 3000);
+      }
+    } catch (_err) {
+      // ignore transient network errors
+    }
+  }
+
+  function renderReceiptBatches(batches) {
+    if (!receiptBatchesPanel) return;
+    receiptBatchesPanel.textContent = "";
+    if (!batches || batches.length === 0) {
+      receiptBatchesPanel.classList.add("hidden");
+      return;
+    }
+    receiptBatchesPanel.classList.remove("hidden");
+
+    for (const batch of batches) {
+      const card = document.createElement("div");
+      card.className = "batch-card";
+
+      const head = document.createElement("div");
+      head.className = "batch-card-head";
+      const title = document.createElement("div");
+      title.className = "batch-card-title";
+      title.textContent =
+        batch.source === "chat_upload" ?
+          "🧾 אצוות קבלות לאישור" :
+          "📁 קבלות חדשות מהרוטינה";
+      head.appendChild(title);
+      card.appendChild(head);
+
+      const summary = document.createElement("div");
+      summary.className = "batch-card-summary";
+      if (batch.status === "extracting") {
+        summary.textContent = `⏳ מפענח ${batch.items?.length || 0} קבלות...`;
+        card.appendChild(summary);
+        const extractingActions = document.createElement("div");
+        extractingActions.className = "batch-card-actions";
+        const cancelExtractingBtn = document.createElement("button");
+        cancelExtractingBtn.type = "button";
+        cancelExtractingBtn.className = "btn btn-sm ghost";
+        cancelExtractingBtn.textContent = "בטל עיבוד";
+        cancelExtractingBtn.addEventListener("click", async () => {
+          cancelExtractingBtn.disabled = true;
+          cancelExtractingBtn.textContent = "מבטל...";
+          const r = await fetch(
+            `/assistant/api/receipts/batches/${encodeURIComponent(batch.batchId)}/cancel`,
+            {method: "POST", credentials: "same-origin"}
+          );
+          if (r.ok) {
+            if (batchPollTimer) {
+              clearTimeout(batchPollTimer);
+              batchPollTimer = null;
+            }
+            showBanner("העיבוד בוטל.", false);
+            await refreshPendingBatches();
+          } else {
+            showBanner("שגיאה בביטול העיבוד.", true);
+            cancelExtractingBtn.disabled = false;
+            cancelExtractingBtn.textContent = "בטל עיבוד";
+          }
+        });
+        extractingActions.appendChild(cancelExtractingBtn);
+        card.appendChild(extractingActions);
+        receiptBatchesPanel.appendChild(card);
+        continue;
+      }
+      const visibleItems = (batch.items || []).filter(
+        (i) => i.status !== "approved" && i.status !== "skipped"
+      );
+      const alreadyApproved = (batch.items || []).filter(
+        (i) => i.status === "approved"
+      ).length;
+      const s = batch.summary || {};
+      const approvedNote =
+        alreadyApproved > 0 ? ` · ✓ ${alreadyApproved} כבר נשמרו לגיליון` : "";
+      summary.textContent =
+        `סה״כ ${visibleItems.length} · ${s.valid || 0} תקינות · ` +
+        `${s.duplicate || 0} כפילויות · ${s.needsReview || 0} לבדיקה` +
+        approvedNote;
+      card.appendChild(summary);
+
+      const rowsWrap = document.createElement("div");
+      rowsWrap.className = "batch-rows";
+      const itemStates = new Map();
+
+      for (const item of visibleItems) {
+        const ext = item.extracted || {};
+        const state = {
+          itemId: item.itemId,
+          checked: Boolean(item.checked),
+          overrides: {
+            vendor: ext.vendor || "",
+            invoiceNumber: ext.invoiceNumber || "",
+            invoiceDate: ext.invoiceDate || "",
+            amount: Number(ext.amount || 0),
+            expenseGroup: ext.expenseGroup || "שונות",
+            expenseType: ext.expenseType || "",
+            description: ext.description || "",
+          },
+        };
+        itemStates.set(item.itemId, state);
+
+        const row = document.createElement("div");
+        row.className = `batch-row ${item.status}`;
+        const main = document.createElement("div");
+        main.className = "batch-row-main";
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = state.checked;
+        cb.addEventListener("change", () => {
+          state.checked = cb.checked;
+          updateApproveBtn();
+        });
+
+        const info = document.createElement("div");
+        info.className = "batch-row-info";
+        const vEl = document.createElement("div");
+        vEl.className = "batch-row-vendor";
+        vEl.textContent = ext.vendor || item.originalFileName;
+        const mEl = document.createElement("div");
+        mEl.className = "batch-row-meta";
+        mEl.textContent =
+          `${ext.currency || "₪"}${ext.amount ?? 0} · ` +
+          `${ext.invoiceDate || "ללא תאריך"} · ${ext.expenseGroup || ""}` +
+          (item.duplicateReason ? ` · ${item.duplicateReason}` : "") +
+          (item.errorReason ? ` · ${item.errorReason}` : "");
+        const fEl = document.createElement("div");
+        fEl.className = "batch-row-file";
+        const fNameSpan = document.createElement("span");
+        fNameSpan.textContent = `📄 ${item.originalFileName}`;
+        fEl.appendChild(fNameSpan);
+        const previewUrl =
+          item.driveArchiveUrl ||
+          (item.attachmentId ?
+            `/assistant/api/receipts/batches/${encodeURIComponent(batch.batchId)}/items/${encodeURIComponent(item.itemId)}/preview` :
+            "");
+        if (previewUrl) {
+          const previewLink = document.createElement("a");
+          previewLink.href = previewUrl;
+          previewLink.target = "_blank";
+          previewLink.rel = "noopener noreferrer";
+          previewLink.className = "batch-row-preview-link";
+          previewLink.textContent = "צפה בקובץ";
+          previewLink.addEventListener("click", (ev) => {
+            if (!item.driveArchiveUrl) {
+              ev.preventDefault();
+              openReceiptPreviewModal(
+                previewUrl,
+                item.originalFileName,
+                item.mimeType
+              );
+            }
+          });
+          fEl.appendChild(previewLink);
+        }
+        info.appendChild(vEl);
+        info.appendChild(mEl);
+        info.appendChild(fEl);
+
+        const wd = item.watchdogReport;
+        let wdBox = null;
+        if (wd && wd.summaryLine) {
+          const wdPill = document.createElement("button");
+          wdPill.type = "button";
+          wdPill.className = `watchdog-pill ${wd.status}`;
+          wdPill.textContent = wd.summaryLine;
+          info.appendChild(wdPill);
+
+          if (Array.isArray(wd.alerts) && wd.alerts.length > 0) {
+            wdBox = document.createElement("div");
+            wdBox.className = "watchdog-detail-box hidden";
+            for (const al of wd.alerts) {
+              const lineEl = document.createElement("div");
+              lineEl.className = "watchdog-alert-line";
+              lineEl.textContent = `• ${al.messageHe}`;
+              if (al.type === "open_credit" && al.creditId) {
+                const actSpan = document.createElement("span");
+                actSpan.className = "watchdog-credit-actions";
+                const applyBtn = document.createElement("button");
+                applyBtn.type = "button";
+                applyBtn.className = "link-btn";
+                applyBtn.textContent = "סמן כקוזז";
+                applyBtn.addEventListener("click", async () => {
+                  const res = await fetch(
+                    `/assistant/api/watchdog/credits/${encodeURIComponent(al.creditId)}/status`,
+                    {
+                      method: "POST",
+                      credentials: "same-origin",
+                      headers: {"Content-Type": "application/json"},
+                      body: JSON.stringify({
+                        status: "applied",
+                        appliedToInvoiceId: ext.invoiceNumber || "",
+                      }),
+                    }
+                  );
+                  if (res.ok) {
+                    applyBtn.disabled = true;
+                    applyBtn.textContent = "קוזז ✓";
+                    showBanner("חשבונית הזיכוי סומנה כקוזזה.", false);
+                  }
+                });
+                actSpan.appendChild(applyBtn);
+                lineEl.appendChild(actSpan);
+              }
+              wdBox.appendChild(lineEl);
+            }
+
+            if (wd.status === "alert") {
+              const disputeBtn = document.createElement("button");
+              disputeBtn.type = "button";
+              disputeBtn.className = "btn btn-sm ghost";
+              disputeBtn.textContent = "נסח הודעת בירור לספק";
+              const disputeWrap = document.createElement("div");
+              disputeWrap.className = "watchdog-dispute-box hidden";
+              disputeBtn.addEventListener("click", async () => {
+                disputeBtn.disabled = true;
+                try {
+                  const dr = await fetch(
+                    "/assistant/api/watchdog/dispute-draft",
+                    {
+                      method: "POST",
+                      credentials: "same-origin",
+                      headers: {"Content-Type": "application/json"},
+                      body: JSON.stringify({
+                        vendorName: ext.vendor || wd.vendorName || "ספק",
+                        invoiceNumber: ext.invoiceNumber || "",
+                        invoiceDate: ext.invoiceDate || "",
+                        currency: ext.currency || "₪",
+                        alerts: wd.alerts,
+                      }),
+                    }
+                  );
+                  if (dr.ok) {
+                    const dj = await dr.json();
+                    disputeWrap.textContent = "";
+                    const ta = document.createElement("textarea");
+                    ta.readOnly = true;
+                    ta.value = dj.draft || "";
+                    const copyBtn = document.createElement("button");
+                    copyBtn.type = "button";
+                    copyBtn.className = "btn btn-sm primary";
+                    copyBtn.textContent = "העתק הודעה";
+                    copyBtn.addEventListener("click", async () => {
+                      await copyTextToClipboard(ta.value);
+                      showBanner("טיוטת הבירור הועתקה ללוח.", false);
+                    });
+                    disputeWrap.appendChild(ta);
+                    disputeWrap.appendChild(copyBtn);
+                    disputeWrap.classList.remove("hidden");
+                  }
+                } finally {
+                  disputeBtn.disabled = false;
+                }
+              });
+              wdBox.appendChild(disputeBtn);
+              wdBox.appendChild(disputeWrap);
+            }
+
+            wdPill.addEventListener("click", () => {
+              wdBox.classList.toggle("hidden");
+            });
+          }
+        }
+
+        const badge = document.createElement("span");
+        badge.className = `batch-row-badge ${item.status}`;
+        badge.textContent =
+          item.status === "valid" ?
+            "תקין" :
+            item.status === "duplicate" ?
+              "כפילות" :
+              "לבדיקה";
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-sm ghost";
+        editBtn.textContent = "ערוך";
+
+        const editGrid = document.createElement("div");
+        editGrid.className = "batch-row-edit hidden";
+        const fields = [
+          {key: "vendor", label: "ספק", type: "text"},
+          {key: "amount", label: "סכום", type: "number"},
+          {key: "invoiceDate", label: "תאריך", type: "text"},
+          {key: "invoiceNumber", label: "מס׳ חשבונית", type: "text"},
+          {key: "expenseGroup", label: "קבוצה", type: "text"},
+          {key: "description", label: "תאור", type: "text"},
+        ];
+        for (const f of fields) {
+          const inp = document.createElement("input");
+          inp.type = f.type;
+          inp.placeholder = f.label;
+          inp.value = String(state.overrides[f.key] ?? "");
+          inp.addEventListener("input", () => {
+            state.overrides[f.key] =
+              f.type === "number" ? Number(inp.value || 0) : inp.value;
+          });
+          editGrid.appendChild(inp);
+        }
+        editBtn.addEventListener("click", () => {
+          editGrid.classList.toggle("hidden");
+        });
+
+        main.appendChild(cb);
+        main.appendChild(info);
+        main.appendChild(badge);
+        main.appendChild(editBtn);
+        row.appendChild(main);
+        if (wdBox) row.appendChild(wdBox);
+        row.appendChild(editGrid);
+        rowsWrap.appendChild(row);
+      }
+
+      card.appendChild(rowsWrap);
+
+      const actions = document.createElement("div");
+      actions.className = "batch-card-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-sm ghost";
+      cancelBtn.textContent =
+        alreadyApproved > 0 ? "בטל נותרים" : "בטל אצווה";
+      const approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "btn btn-sm primary";
+
+      const updateApproveBtn = () => {
+        const count = Array.from(itemStates.values()).filter(
+          (x) => x.checked
+        ).length;
+        approveBtn.textContent = `אשר את המסומנים (${count})`;
+        approveBtn.disabled = count === 0;
+      };
+      updateApproveBtn();
+
+      cancelBtn.addEventListener("click", async () => {
+        cancelBtn.disabled = true;
+        approveBtn.disabled = true;
+        const r = await fetch(
+          `/assistant/api/receipts/batches/${encodeURIComponent(batch.batchId)}/cancel`,
+          {method: "POST", credentials: "same-origin"}
+        );
+        if (r.ok) {
+          showBanner("האצווה בוטלה.", false);
+          await Promise.all([refreshPendingBatches(), loadChatHistory()]);
+        } else {
+          showBanner("שגיאה בביטול האצווה.", true);
+          cancelBtn.disabled = false;
+          updateApproveBtn();
+        }
+      });
+
+      approveBtn.addEventListener("click", async () => {
+        approveBtn.disabled = true;
+        cancelBtn.disabled = true;
+        approveBtn.textContent = "שומר...";
+        const r = await fetch(
+          `/assistant/api/receipts/batches/${encodeURIComponent(batch.batchId)}/approve`,
+          {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+              items: Array.from(itemStates.values()),
+            }),
+          }
+        );
+        if (r.ok) {
+          const out = await r.json();
+          showBanner(
+            `נשמרו ${out.approvedCount || 0} קבלות לגיליון ההוצאות.`,
+            false
+          );
+          await Promise.all([refreshPendingBatches(), loadChatHistory()]);
+        } else {
+          const err = await r.json().catch(() => ({}));
+          showBanner(err.error || "שגיאה באישור האצווה.", true);
+          cancelBtn.disabled = false;
+          updateApproveBtn();
+        }
+      });
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(approveBtn);
+      card.appendChild(actions);
+      receiptBatchesPanel.appendChild(card);
+    }
+  }
+
+  async function loadReceiptSyncRuns() {
+    if (!receiptSyncRunsSection || !receiptSyncRunsList) return;
+    try {
+      const res = await fetch("/assistant/api/receipts/sync/runs", {
+        credentials: "same-origin",
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const runs = Array.isArray(data.runs) ? data.runs : [];
+      if (runs.length === 0) {
+        receiptSyncRunsSection.classList.add("hidden");
+        return;
+      }
+      receiptSyncRunsSection.classList.remove("hidden");
+      receiptSyncRunsList.textContent = "";
+      for (const r of runs) {
+        const el = document.createElement("div");
+        el.className = "sync-run-item";
+        const tsMs = r.startedAt?._seconds ? r.startedAt._seconds * 1000 : Date.now();
+        const left = document.createElement("span");
+        left.textContent =
+          `${formatDateLabel(tsMs)} ${formatTimeLabel(tsMs)} · ` +
+          `${r.trigger === "scheduled" ? "אוטומטי" : "ידני"}`;
+        const right = document.createElement("span");
+        right.className = "muted";
+        right.textContent =
+          `נסרקו ${r.scanned || 0} · בתור ${r.queued || 0} · כפילויות ${r.skippedDuplicate || 0}`;
+        el.appendChild(left);
+        el.appendChild(right);
+        receiptSyncRunsList.appendChild(el);
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  const navMenuWrap = document.getElementById("nav-menu-wrap");
+  const navMenuBtn = document.getElementById("nav-menu-btn");
+  const navMenu = document.getElementById("nav-menu");
+
+  function setNavMenuOpen(open) {
+    if (!navMenu || !navMenuBtn) return;
+    navMenu.classList.toggle("hidden", !open);
+    navMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function setNavMenuVisible(visible) {
+    if (!navMenuWrap) return;
+    navMenuWrap.classList.toggle("hidden", !visible);
+    if (!visible) setNavMenuOpen(false);
+  }
+
+  if (navMenuBtn && navMenu) {
+    navMenuBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setNavMenuOpen(navMenu.classList.contains("hidden"));
+    });
+    document.addEventListener("click", (ev) => {
+      if (
+        !navMenu.classList.contains("hidden") &&
+        navMenuWrap &&
+        !navMenuWrap.contains(ev.target)
+      ) {
+        setNavMenuOpen(false);
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !navMenu.classList.contains("hidden")) {
+        setNavMenuOpen(false);
+      }
+    });
+  }
 
   const micBtn = document.getElementById("mic-btn");
   const chatSendBtn = document.getElementById("chat-send-btn");
@@ -1176,6 +1901,7 @@
     const cached = readChatCache();
     if (!cached || cached.length === 0) return;
     appShell.classList.remove("hidden");
+    setNavMenuVisible(true);
     unauthCard.classList.add("hidden");
     renderMessages(cached);
     lastServerTimestampMs = cached.reduce(
@@ -1294,6 +2020,7 @@
       clearChatCache();
       renderMessages([]);
       appShell.classList.add("hidden");
+      setNavMenuVisible(false);
       if (pendingToken) {
         magicLinkCard.classList.remove("hidden");
       } else {
@@ -1312,6 +2039,7 @@
     magicLinkCard.classList.add("hidden");
     unauthCard.classList.add("hidden");
     appShell.classList.remove("hidden");
+    setNavMenuVisible(true);
 
     currentDisplayName = data.displayName || "";
     userNameEl.textContent = currentDisplayName;
@@ -1400,6 +2128,33 @@
       expensesFolderLabel.textContent = fName ?
         `תיקיית שמירה: ${fName}` :
         "תיקיית שמירה: קבלות (לפי שנה) ב-TikTak AI Assistant";
+    }
+    if (receiptRoutineEnabled) {
+      receiptRoutineEnabled.checked = Boolean(
+        data.preferences.receiptRoutineEnabled
+      );
+    }
+    if (receiptRoutineFrequency) {
+      const freq = data.preferences.receiptRoutineFrequency || "weekly";
+      receiptRoutineFrequency.value = freq;
+      populateRoutineDayOptions(freq, data.preferences.receiptRoutineDay ?? 0);
+    }
+    if (receiptRoutineTime && data.preferences.receiptRoutineTime) {
+      receiptRoutineTime.value = data.preferences.receiptRoutineTime;
+    }
+    if (watchdogEnabledEl) {
+      watchdogEnabledEl.checked = data.preferences.watchdogEnabled !== false;
+    }
+    if (watchdogDriftPctEl && data.preferences.watchdogDriftPct !== undefined) {
+      watchdogDriftPctEl.value = String(data.preferences.watchdogDriftPct);
+    }
+    if (watchdogDriftAbsEl && data.preferences.watchdogDriftAbs !== undefined) {
+      watchdogDriftAbsEl.value = String(data.preferences.watchdogDriftAbs);
+    }
+    if (watchdogVatPctEl && data.preferences.watchdogVatRate !== undefined) {
+      watchdogVatPctEl.value = String(
+        Math.round(data.preferences.watchdogVatRate * 1000) / 10
+      );
     }
     if (expensesResetFolderBtn) {
       expensesResetFolderBtn.classList.toggle(
@@ -2165,6 +2920,7 @@
   }
 
   tabChat.addEventListener("click", () => {
+    setNavMenuOpen(false);
     tabChat.classList.add("active");
     tabDocs.classList.remove("active");
     tabSettings.classList.remove("active");
@@ -2174,6 +2930,7 @@
   });
 
   tabDocs.addEventListener("click", async () => {
+    setNavMenuOpen(false);
     tabDocs.classList.add("active");
     tabChat.classList.remove("active");
     tabSettings.classList.remove("active");
@@ -2182,10 +2939,15 @@
     settingsCard.classList.add("hidden");
     docsListView.classList.remove("hidden");
     docViewer.classList.add("hidden");
-    await Promise.all([loadDriveFiles(), loadDocumentsList()]);
+    await Promise.all([
+      loadDriveFiles(),
+      loadDocumentsList(),
+      loadReceiptSyncRuns(),
+    ]);
   });
 
   tabSettings.addEventListener("click", async () => {
+    setNavMenuOpen(false);
     tabSettings.classList.add("active");
     tabChat.classList.remove("active");
     tabDocs.classList.remove("active");
@@ -2445,6 +3207,7 @@
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ]);
   let stagedAttachment = null;
+  let stagedChatAttachments = [];
   let isAssistantWorking = false;
 
   function updateComposerState() {
@@ -2457,7 +3220,9 @@
     }
     if (chatStopBtn) chatStopBtn.classList.add("hidden");
     const isActive =
-      (chatInput.value || "").trim().length > 0 || Boolean(stagedAttachment);
+      (chatInput.value || "").trim().length > 0 ||
+      Boolean(stagedAttachment) ||
+      stagedChatAttachments.length > 0;
     micBtn.classList.toggle("hidden", isActive);
     chatSendBtn.classList.toggle("hidden", !isActive);
     cameraBtn.classList.toggle("hidden", isActive);
@@ -2490,6 +3255,7 @@
 
   function clearStagedAttachment() {
     stagedAttachment = null;
+    stagedChatAttachments = [];
     attachmentThumb.src = "";
     attachmentThumb.classList.add("hidden");
     attachmentChipLabel.textContent = "";
@@ -2639,11 +3405,153 @@
 
   [fileCameraInput, fileGalleryInput, fileDocInput].forEach((inputEl) => {
     inputEl.addEventListener("change", (ev) => {
-      const file = ev.target.files && ev.target.files[0];
+      const files = ev.target.files ? Array.from(ev.target.files) : [];
       ev.target.value = "";
-      stageAttachmentFile(file);
+      if (files.length === 0) return;
+      if (files.length === 1 && queuedBatchFiles.length === 0) {
+        stageAttachmentFile(files[0]);
+        return;
+      }
+      const allowed = files.filter(
+        (f) =>
+          f.type.startsWith("image/") || f.type === "application/pdf"
+      );
+      if (allowed.length === 0) {
+        showBanner("לאצוות קבלות ניתן לצרף תמונות או קובצי PDF בלבד.", true);
+        return;
+      }
+      const spaceLeft = MAX_CHAT_BATCH_FILES - queuedBatchFiles.length;
+      if (spaceLeft <= 0) {
+        showBanner(`ניתן להעלות עד ${MAX_CHAT_BATCH_FILES} קבלות בכל אצווה.`, true);
+        return;
+      }
+      queuedBatchFiles.push(...allowed.slice(0, spaceLeft));
+      if (allowed.length > spaceLeft) {
+        showBanner(`נוספו ${spaceLeft} קבלות ראשונות (מקסימום ${MAX_CHAT_BATCH_FILES}).`, false);
+      }
+      renderBatchQueue();
     });
   });
+
+  if (batchQueueClearBtn) {
+    batchQueueClearBtn.addEventListener("click", () => {
+      queuedBatchFiles = [];
+      renderBatchQueue();
+    });
+  }
+
+  if (batchQueueChatBtn) {
+    batchQueueChatBtn.addEventListener("click", async () => {
+      if (queuedBatchFiles.length === 0) return;
+      const chosen = queuedBatchFiles.slice(0, 5);
+      const skippedCount = queuedBatchFiles.length - chosen.length;
+      // Immediately hide the batch queue bar
+      queuedBatchFiles = [];
+      renderBatchQueue();
+
+      if (chosen.length === 1) {
+        await stageAttachmentFile(chosen[0]);
+      } else {
+        try {
+          const encoded = await Promise.all(
+            chosen.map(async (f) => ({
+              name: f.name || "attachment",
+              mimeType: inferMimeType(f),
+              dataBase64: await fileToBase64(f),
+            }))
+          );
+          stagedAttachment = null;
+          stagedChatAttachments = encoded;
+          attachmentThumb.src = "";
+          attachmentThumb.classList.add("hidden");
+          const names = encoded.map((e) => e.name).join(", ");
+          attachmentChipLabel.textContent =
+            `📎 ${encoded.length} קבצים: ${names}`;
+          attachmentChip.classList.remove("hidden");
+          updateComposerState();
+        } catch (_err) {
+          showBanner("שגיאה בקריאת הקבצים לצ׳אט.", true);
+          return;
+        }
+      }
+      if (skippedCount > 0) {
+        showBanner("צורפו 5 קבצים ראשונים לצ׳אט (מקסימום 5 בהודעה).", false);
+      }
+      if (chatInput) chatInput.focus();
+    });
+  }
+
+  if (batchQueueUploadBtn) {
+    batchQueueUploadBtn.addEventListener("click", async () => {
+      if (queuedBatchFiles.length === 0) return;
+      batchQueueUploadBtn.disabled = true;
+      batchQueueUploadBtn.textContent = "מעלה...";
+      try {
+        const encoded = await Promise.all(
+          queuedBatchFiles.map(async (f) => ({
+            fileName: f.name,
+            mimeType: f.type || "image/jpeg",
+            dataBase64: await fileToBase64(f),
+          }))
+        );
+        const res = await fetch("/assistant/api/receipts/batch", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({files: encoded}),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showBanner(err.error || "שגיאה בהעלאת אצוות הקבלות.", true);
+          return;
+        }
+        queuedBatchFiles = [];
+        renderBatchQueue();
+        showBanner("הקבלות הועלו לעיבוד! כרטיס האישור יופיע בעוד רגע.", false);
+        await refreshPendingBatches();
+      } catch (_err) {
+        showBanner("שגיאה בקריאת הקבצים להעלאה.", true);
+      } finally {
+        batchQueueUploadBtn.disabled = false;
+      }
+    });
+  }
+
+  if (receiptRoutineFrequency) {
+    receiptRoutineFrequency.addEventListener("change", () => {
+      populateRoutineDayOptions(receiptRoutineFrequency.value, 0);
+    });
+  }
+
+  if (receiptSyncNowBtn) {
+    receiptSyncNowBtn.addEventListener("click", async () => {
+      receiptSyncNowBtn.disabled = true;
+      receiptSyncNowBtn.textContent = "סורק...";
+      try {
+        const res = await fetch("/assistant/api/receipts/sync/run", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        if (res.ok) {
+          const out = await res.json();
+          const run = out.run || {};
+          if (run.status === "completed") {
+            showBanner(`נמצאו ${run.queued || 0} קבלות חדשות לאישור בצ׳אט.`, false);
+            await Promise.all([refreshPendingBatches(), loadChatHistory()]);
+          } else if (run.status === "no_new_files") {
+            showBanner(run.errorMessage || "לא נמצאו קבלות חדשות.", false);
+          } else {
+            showBanner(run.errorMessage || "שגיאה בסריקת התיקייה.", true);
+          }
+        } else {
+          showBanner("שגיאה בהפעלת הסנכרון.", true);
+        }
+      } finally {
+        receiptSyncNowBtn.disabled = false;
+        receiptSyncNowBtn.textContent = "הרץ עכשיו";
+      }
+    });
+  }
 
   attachmentRemoveBtn.addEventListener("click", clearStagedAttachment);
 
@@ -2694,11 +3602,13 @@
       return;
     }
     const text = (chatInput.value || "").trim();
-    if (!text && !stagedAttachment) return;
+    const hasMulti = stagedChatAttachments.length > 0;
+    if (!text && !stagedAttachment && !hasMulti) return;
 
     const messageId = crypto.randomUUID();
     const usedVoice = lastInputWasVoice;
     const attachmentToSend = stagedAttachment;
+    const multiToSend = hasMulti ? [...stagedChatAttachments] : [];
     lastInputWasVoice = false;
     chatInput.value = "";
     clearStagedAttachment();
@@ -2706,11 +3616,16 @@
     updateComposerState();
     chatInput.blur();
 
-    const displayUserText = attachmentToSend ?
-      text ?
-        `[קובץ מצורף] ${text}` :
-        "[קובץ מצורף]" :
-      text;
+    const attPrefix =
+      multiToSend.length > 1 ?
+        `[${multiToSend.length} קבצים מצורפים]` :
+        "[קובץ מצורף]";
+    const displayUserText =
+      multiToSend.length > 0 || attachmentToSend ?
+        text ?
+          `${attPrefix} ${text}` :
+          attPrefix :
+        text;
     const prevCount = chatMessagesEl.querySelectorAll(".msg-bubble").length;
     appendBubble("user", displayUserText, Date.now());
     showTempAckBubble(usedVoice);
@@ -2719,15 +3634,17 @@
     const payload = {
       messageId,
       text,
-      ...(attachmentToSend ?
-        {
-          attachment: {
-            name: attachmentToSend.name,
-            mimeType: attachmentToSend.mimeType,
-            dataBase64: attachmentToSend.dataBase64,
-          },
-        } :
-        {}),
+      ...(multiToSend.length > 0 ?
+        {attachments: multiToSend} :
+        attachmentToSend ?
+          {
+            attachment: {
+              name: attachmentToSend.name,
+              mimeType: attachmentToSend.mimeType,
+              dataBase64: attachmentToSend.dataBase64,
+            },
+          } :
+          {}),
     };
 
     const res = await fetch("/assistant/api/chat", {
@@ -2844,6 +3761,29 @@
           expensesSheetSelect && expensesSheetSelect.value ?
             expensesSheetSelect.value :
             null,
+        receiptRoutineEnabled: receiptRoutineEnabled ?
+          receiptRoutineEnabled.checked :
+          false,
+        receiptRoutineFrequency: receiptRoutineFrequency ?
+          receiptRoutineFrequency.value :
+          "weekly",
+        receiptRoutineDay:
+          receiptRoutineDay && !receiptRoutineDay.classList.contains("hidden") ?
+            Number(receiptRoutineDay.value) :
+            null,
+        receiptRoutineTime: receiptRoutineTime ?
+          receiptRoutineTime.value :
+          "09:00",
+        watchdogEnabled: watchdogEnabledEl ? watchdogEnabledEl.checked : true,
+        watchdogDriftPct: watchdogDriftPctEl ?
+          Number(watchdogDriftPctEl.value || 3) :
+          3,
+        watchdogDriftAbs: watchdogDriftAbsEl ?
+          Number(watchdogDriftAbsEl.value || 10) :
+          10,
+        watchdogVatRate: watchdogVatPctEl ?
+          Number(watchdogVatPctEl.value || 18) / 100 :
+          0.18,
         voiceEnabled: toggleVoice ? toggleVoice.checked : true,
         memoryEnabled: toggleMemory ? toggleMemory.checked : true,
         blackBoxEnabled: toggleBlackBox ? toggleBlackBox.checked : true,
@@ -2908,6 +3848,7 @@
     clearChatCache();
     renderMessages([]);
     appShell.classList.add("hidden");
+    setNavMenuVisible(false);
     unauthCard.classList.remove("hidden");
     showBanner("התנתקת מהמערכת.", false);
   });
@@ -2921,6 +3862,7 @@
       clearChatCache();
       renderMessages([]);
       appShell.classList.add("hidden");
+      setNavMenuVisible(false);
       unauthCard.classList.remove("hidden");
       showBanner("נותקת מכל המכשירים.", false);
     } else {
@@ -2942,6 +3884,7 @@
       if (now - lastVisibilityLoadMs < 1500) return;
       lastVisibilityLoadMs = now;
       loadChatHistory();
+      checkForAppUpdate();
     }
   });
 
@@ -2973,5 +3916,10 @@
   }
 
   hydrateFromChatCache();
-  Promise.all([loadPreferences(), loadChatHistory()]);
+  Promise.all([loadPreferences(), loadChatHistory(), refreshPendingBatches()]);
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      checkForAppUpdate();
+    }
+  }, 5 * 60 * 1000);
 })();
