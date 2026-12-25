@@ -6,6 +6,7 @@ export {
   assistantApi,
   onFamilyMemberRemoved,
   processAssistantTurnTask,
+  processGmailResearchJobTask,
   processReceiptBatchTask,
   processResearchJobTask,
   processRoutineRunTask,

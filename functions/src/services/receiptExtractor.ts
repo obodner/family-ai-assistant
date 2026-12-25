@@ -9,7 +9,12 @@ import {
   sanitizeDriveFileName,
 } from "../utils/expenseCategories.js";
 
-const DEFAULT_EXTRACTOR_MODEL = "gemini-3.8-flash";
+import {
+  extractTokenUsage,
+  TokenUsage,
+} from "../utils/costCalculator.js";
+
+const DEFAULT_EXTRACTOR_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_VERTEX_LOCATION = "eu";
 
 export interface ReceiptExtractInput {
@@ -20,6 +25,7 @@ export interface ReceiptExtractInput {
   mimeType: string;
   dataBase64: string;
   nowMs?: number;
+  onUsage?: (usage: TokenUsage, model: string) => void;
 }
 
 /**
@@ -184,6 +190,11 @@ export async function extractReceiptFromAttachment(
       maxOutputTokens: 4096,
     },
   });
+
+  const usage = extractTokenUsage(response.usageMetadata);
+  if (usage && input.onUsage) {
+    input.onUsage(usage, model);
+  }
 
   const rawText = response.text ?? "";
   if (!rawText.trim()) {

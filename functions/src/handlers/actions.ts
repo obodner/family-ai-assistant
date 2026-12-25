@@ -503,7 +503,7 @@ async function executeApprovedGoogleWrite(
     );
     return (
       `הקובץ "${created.name}" נוצר בתיקיית TikTak AI Assistant.\n` +
-      `פתח ב-Google: ${created.webViewLink}`
+      `${created.webViewLink}`
     );
   }
 
@@ -518,7 +518,7 @@ async function executeApprovedGoogleWrite(
     );
     return (
       `הקובץ "${updated.name}" עודכן בהצלחה.\n` +
-      `פתח ב-Google: ${updated.webViewLink}`
+      `${updated.webViewLink}`
     );
   }
 

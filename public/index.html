@@ -15,7 +15,7 @@
     href="https://fonts.googleapis.com/css2?family=Playpen+Sans+Hebrew:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=60" />
+  <link rel="stylesheet" href="/styles.css?v=65" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://apis.google.com/js/api.js" async defer></script>
 </head>
@@ -63,6 +63,7 @@
             <span id="tab-chat-badge" class="nav-badge-inline hidden">0</span>
           </button>
           <button id="tab-docs" class="tab" type="button" role="menuitem">📁 מסמכים</button>
+          <button id="tab-connectors" class="tab" type="button" role="menuitem">🔗 חיבורים</button>
           <button id="tab-settings" class="tab" type="button" role="menuitem">⚙️ הגדרות</button>
           <div class="nav-menu-divider" role="separator"></div>
           <button id="nav-refresh-btn" class="tab nav-refresh-btn" type="button" role="menuitem">
@@ -119,6 +120,7 @@
             <div id="chat-search-results" class="search-modal-results"></div>
           </div>
         </div>
+        <div id="gmail-research-panel" class="gmail-research-panel hidden"></div>
         <div id="receipt-batches-panel" class="receipt-batches-panel hidden"></div>
         <div id="pending-actions" class="pending-actions"></div>
         <div id="voice-bar" class="voice-bar hidden">
@@ -195,10 +197,6 @@
               </div>
             </div>
             <div id="expenses-docs-list" class="docs-list"></div>
-            <div id="receipt-sync-runs-section" class="receipt-sync-runs-section hidden">
-              <h3>היסטוריית סנכרון קבלות</h3>
-              <div id="receipt-sync-runs-list" class="docs-list"></div>
-            </div>
             <div class="divider"></div>
           </div>
 
@@ -250,33 +248,7 @@
         </div>
       </section>
 
-      <section id="settings-card" class="card hidden">
-        <div class="identity-box">
-          <div>
-            <span class="label">מחובר/ת בתור:</span>
-            <strong id="user-name"></strong>
-            <span id="user-phone" class="muted"></span>
-          </div>
-          <div class="actions">
-            <button id="logout-btn" class="btn btn-sm ghost" type="button">התנתק</button>
-            <button id="logout-all-btn" class="btn btn-sm ghost" type="button">
-              נתק מכל המכשירים
-            </button>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
-        <div class="oauth-section">
-          <h2>התראות דחיפה (Push)</h2>
-          <p id="push-status" class="muted"></p>
-          <button id="enable-push-btn" class="btn btn-sm ghost" type="button">
-            הפעל התראות במכשיר זה
-          </button>
-        </div>
-
-        <div class="divider"></div>
-
+      <section id="connectors-card" class="card hidden">
         <div class="oauth-section">
           <h2>חשבון Google</h2>
           <p id="oauth-status" class="muted"></p>
@@ -295,8 +267,9 @@
 
         <div class="divider"></div>
 
-        <form id="preferences-form" class="prefs-form">
+        <div class="connectors-section">
           <h2>הרשאות כלים</h2>
+          <p class="muted connectors-autosave-hint">כל שינוי נשמר אוטומטית.</p>
 
           <div class="toggle-row">
             <span>
@@ -356,6 +329,60 @@
               <option value="act">קריאה + יצירה/עריכה (באישור)</option>
             </select>
           </div>
+
+          <div id="connectors-feedback" class="prefs-feedback" role="status"></div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="future-connectors-section">
+          <h2>חיבורים עתידיים</h2>
+          <div class="future-connector-card">
+            <div>
+              <strong>Microsoft Outlook</strong>
+              <small class="muted">סנכרון מיילים ויומן מ-Outlook / Microsoft 365</small>
+            </div>
+            <span class="coming-soon-badge">בקרוב</span>
+          </div>
+          <div class="future-connector-card">
+            <div>
+              <strong>Google Contacts</strong>
+              <small class="muted">חיפוש ושליפת פרטי קשר מתוך אנשי הקשר שלך</small>
+            </div>
+            <span class="coming-soon-badge">בקרוב</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="settings-card" class="card hidden">
+        <div class="identity-box">
+          <div>
+            <span class="label">מחובר/ת בתור:</span>
+            <strong id="user-name"></strong>
+            <span id="user-phone" class="muted"></span>
+          </div>
+          <div class="actions">
+            <button id="logout-btn" class="btn btn-sm ghost" type="button">התנתק</button>
+            <button id="logout-all-btn" class="btn btn-sm ghost" type="button">
+              נתק מכל המכשירים
+            </button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="oauth-section">
+          <h2>התראות דחיפה (Push)</h2>
+          <p id="push-status" class="muted"></p>
+          <button id="enable-push-btn" class="btn btn-sm ghost" type="button">
+            הפעל התראות במכשיר זה
+          </button>
+        </div>
+
+        <div class="divider"></div>
+
+        <form id="preferences-form" class="prefs-form">
+          <h2>הגדרות כלליות</h2>
 
           <div id="expenses-settings-block" class="expenses-settings-block hidden">
             <div class="expenses-top-row">
@@ -510,6 +537,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=57" defer></script>
+  <script src="/app.js?v=65" defer></script>
 </body>
 </html>

@@ -39,8 +39,8 @@ import {formatExpenseCategoriesForPrompt} from "../utils/expenseCategories.js";
 import {ExistingCalendarEvent} from "../utils/scheduleCollision.js";
 import {purgeUserTraces, TraceRecorder} from "./traces.js";
 import {
+  sanitizeUrlsKeepTrustedGoogle,
   sanitizeXmlVar,
-  stripAllUrls,
   wrapUntrustedData,
 } from "../utils/promptSafety.js";
 import {sanitizeError} from "../utils/sanitize.js";
@@ -66,7 +66,7 @@ const ATTACHMENT_CHUNK_CHARS = 700_000;
 const MAX_ATTACHMENT_TEXT_CHARS = 15000;
 const EPHEMERAL_ATTACHMENT_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_VERTEX_LOCATION = "eu";
-const DEFAULT_VERTEX_MODEL = "gemini-3.8-flash";
+const DEFAULT_VERTEX_MODEL = "gemini-3.5-flash-lite";
 
 export interface TurnTaskPayload {
   userId: string;
@@ -1287,13 +1287,43 @@ export async function processAssistantTurn(
       prefs.memoryEnabled !== false ?
         await listUserMemories(deps.db, userId) :
         [];
-    const systemInstruction = buildSystemInstruction(
+    const baseSystemInstruction = buildSystemInstruction(
       profile.displayName,
       prefs.systemPromptCustom,
       nowMs,
       profile.gender,
       memories
     );
+    let driveFilesBlock = "";
+    if (
+      (prefs.driveLevel === "read" || prefs.driveLevel === "act") &&
+      userRef
+    ) {
+      try {
+        const dfSnap = await userRef.collection("drive_files").limit(25).get();
+        if (!dfSnap.empty) {
+          const lines = dfSnap.docs.map((d) => {
+            const f = d.data() as {
+              fileId?: string;
+              name?: string;
+              fileType?: string;
+            };
+            const fName = f.name || "";
+            const fType = f.fileType || "file";
+            const fId = f.fileId || d.id;
+            return `- "${fName}" (${fType}) id=${fId}`;
+          });
+          driveFilesBlock =
+            "\n\nAuthorized Google Drive files (use these IDs directly with " +
+            "read_drive_file / propose_update_drive_file — no need to call " +
+            "list_drive_files first unless looking for a newly added file):\n" +
+            lines.join("\n");
+        }
+      } catch {
+        // Non-fatal; model can still call list_drive_files
+      }
+    }
+    const systemInstruction = baseSystemInstruction + driveFilesBlock;
     const runModel =
       deps.generateTurn ?? ((inp) => defaultGenerateTurn(deps.projectId, inp));
 
@@ -1458,6 +1488,36 @@ export async function processAssistantTurn(
         contents.push({role: "user", parts: responseParts});
         toolTotalMs += Date.now() - toolStart;
       }
+
+      // Graceful fallback when tool loop reaches MAX_TOOL_ITERATIONS with no
+      // final text — force one tool-less summary instead of a generic error.
+      if (!finalRawText && !(await isTurnCancelled(deps.db, userId))) {
+        contents.push({
+          role: "user",
+          parts: [
+            {
+              text:
+                "הגעת למגבלת חיפושי הכלים לתור זה. סכם בקצרה בעברית את מה " +
+                "שמצאת עד כה, ציין שהסריקה הייתה חלקית אם נשארו תוצאות, " +
+                "והצע להריץ סריקת Gmail עמוקה (propose_gmail_research) אם " +
+                "נדרש ניתוח של מאות מיילים או שנה שלמה.",
+            },
+          ],
+        });
+        const fallbackResult = await runModel({
+          model,
+          location,
+          systemInstruction,
+          contents,
+          tools: [],
+        });
+        if (fallbackResult.usage) {
+          turnUsage = turnUsage ?
+            mergeTokenUsage(turnUsage, fallbackResult.usage) :
+            fallbackResult.usage;
+        }
+        finalRawText = fallbackResult.text ?? "";
+      }
     } catch (turnErr) {
       logger.error("processAssistantTurn model/tool error", sanitizeError(
         turnErr
@@ -1471,7 +1531,7 @@ export async function processAssistantTurn(
     }
 
     const safeReply =
-      stripAllUrls(finalRawText) ||
+      sanitizeUrlsKeepTrustedGoogle(finalRawText) ||
       "לא הצלחתי לנסח תשובה כרגע, נסה/י שוב בעוד רגע.";
 
     const retentionDays = prefs.chatRetentionDays ?? 90;

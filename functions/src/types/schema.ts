@@ -1154,3 +1154,52 @@ export const WatchdogDisputeDraftRequestSchema = z.object({
     })
   ).max(50),
 });
+
+// ============================================================
+// Deep Gmail Research (2-Pass + Bounded Pass 3 PDF Extraction)
+// ============================================================
+
+export type GmailResearchStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export type GmailResearchStage =
+  | "queued"
+  | "listing"
+  | "fetching_meta"
+  | "analyzing"
+  | "fetching_bodies"
+  | "extracting_pdfs"
+  | "synthesizing"
+  | "done";
+
+export interface GmailResearchProgress {
+  scanned: number;
+  total: number;
+  matched: number;
+  pdfsExtracted: number;
+}
+
+/**
+ * Firestore document: gmail_research_jobs/{jobId}
+ * Backend Admin SDK only.
+ */
+export interface GmailResearchJobDoc {
+  jobId: string;
+  userId: string;
+  title: string;
+  userPrompt: string;
+  gmailQuery: string;
+  maxEmails: number;
+  status: GmailResearchStatus;
+  stage: GmailResearchStage;
+  progress: GmailResearchProgress;
+  docId?: string;
+  errorMessage?: string;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+  expiresAt: Timestamp;
+}

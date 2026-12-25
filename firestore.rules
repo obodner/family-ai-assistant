@@ -155,6 +155,10 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /gmail_research_jobs/{jobId} {
+      allow read, write: if false;
+    }
+
     match /routine_runs/{runKey} {
       allow read, write: if false;
     }

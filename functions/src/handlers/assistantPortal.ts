@@ -120,6 +120,14 @@ import {
   handleWatchdogDisputeDraft,
   WatchdogApiDeps,
 } from "./watchdog.js";
+import {
+  GmailResearchApiDeps,
+  GmailResearchTaskPayload,
+  handleCancelGmailResearchJob,
+  handleListOpenGmailResearchJobs,
+  handleStartGmailResearchJob,
+  processGmailResearchJob,
+} from "./gmailResearch.js";
 
 export const googleOAuthClientId = defineSecret("GOOGLE_OAUTH_CLIENT_ID");
 export const googleOAuthClientSecret = defineSecret(
@@ -469,7 +477,8 @@ export type AssistantAppDeps = OAuthDeps &
   ResearchApiDeps &
   RoutineApiDeps &
   ReceiptBatchApiDeps &
-  WatchdogApiDeps;
+  WatchdogApiDeps &
+  GmailResearchApiDeps;
 
 /**
  * Builds the Express application for /assistant/** routes.
@@ -658,6 +667,22 @@ export function createAssistantApp(
       handleUpdateWatchdogCreditStatus(r, s, d, req.params.creditId)
     )(req, res)
   );
+  app.get(
+    "/assistant/api/gmail-research/open",
+    wrap(handleListOpenGmailResearchJobs)
+  );
+  app.post(
+    "/assistant/api/gmail-research/:jobId/start",
+    (req, res) => wrap((r, s, d) =>
+      handleStartGmailResearchJob(r, s, d, req.params.jobId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/gmail-research/:jobId/cancel",
+    (req, res) => wrap((r, s, d) =>
+      handleCancelGmailResearchJob(r, s, d, req.params.jobId)
+    )(req, res)
+  );
   app.patch(
     "/assistant/api/routines/:routineId",
     (req, res) => wrap((r, s, d) =>
@@ -754,6 +779,12 @@ const assistantApp = createAssistantApp(() => {
     enqueueReceiptBatch: async (payload: ReceiptBatchTaskPayload) => {
       const queue = getFunctions().taskQueue(
         "locations/europe-west1/functions/processReceiptBatchTask"
+      );
+      await queue.enqueue(payload);
+    },
+    enqueueGmailResearchJob: async (payload: GmailResearchTaskPayload) => {
+      const queue = getFunctions().taskQueue(
+        "locations/europe-west1/functions/processGmailResearchJobTask"
       );
       await queue.enqueue(payload);
     },
@@ -927,6 +958,35 @@ export const processReceiptBatchTask = onTaskDispatched(
     const payload = req.data as ReceiptBatchTaskPayload;
     const privKey = vapidPrivateKey.value();
     await processReceiptBatch(
+      {
+        db: getDefaultFirestore(),
+        projectId: process.env.GCLOUD_PROJECT || "familyai-assistant",
+        clientId: googleOAuthClientId.value(),
+        clientSecret: googleOAuthClientSecret.value(),
+        sendWebPush: (sub, pushPayload) =>
+          sendDefaultWebPush(sub, pushPayload, privKey),
+      },
+      payload
+    );
+  }
+);
+
+/**
+ * Cloud Tasks worker executing Deep Gmail Research (2-pass + bounded PDFs).
+ */
+export const processGmailResearchJobTask = onTaskDispatched(
+  {
+    region: "europe-west1",
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    retryConfig: {maxAttempts: 1, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 5},
+    secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
+  },
+  async (req) => {
+    const payload = req.data as GmailResearchTaskPayload;
+    const privKey = vapidPrivateKey.value();
+    await processGmailResearchJob(
       {
         db: getDefaultFirestore(),
         projectId: process.env.GCLOUD_PROJECT || "familyai-assistant",

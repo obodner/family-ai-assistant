@@ -31,6 +31,18 @@ const FLASH_PRICING: ModelPricingUsdPer1M = {
   cachedInput: 0.0375,
 };
 
+const FLASH_38_REGIONAL_PRICING: ModelPricingUsdPer1M = {
+  input: 1.5,
+  output: 7.5,
+  cachedInput: 0.17,
+};
+
+const FLASH_35_LITE_REGIONAL_PRICING: ModelPricingUsdPer1M = {
+  input: 0.33,
+  output: 2.75,
+  cachedInput: 0.033,
+};
+
 const PRO_PRICING: ModelPricingUsdPer1M = {
   input: 1.25,
   output: 10.0,
@@ -38,9 +50,10 @@ const PRO_PRICING: ModelPricingUsdPer1M = {
 };
 
 const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricingUsdPer1M> = {
-  "gemini-3.8-flash": FLASH_PRICING,
+  "gemini-3.8-flash": FLASH_38_REGIONAL_PRICING,
+  "gemini-3.5-flash-lite": FLASH_35_LITE_REGIONAL_PRICING,
   "gemini-2.5-flash": FLASH_PRICING,
-  "gemini-4-hydrogen": FLASH_PRICING,
+  "gemini-4-hydrogen": FLASH_38_REGIONAL_PRICING,
   "gemini-2.5-pro": PRO_PRICING,
 };
 
@@ -136,11 +149,17 @@ export function estimateCostNis(
 
   const billableCached = Math.min(usage.cachedTokens, usage.inputTokens);
   const nonCachedInput = Math.max(0, usage.inputTokens - billableCached);
+  // Vertex AI bills thinking/reasoning tokens at the text output rate.
+  const thinkingTokens = Math.max(
+    0,
+    usage.totalTokens - usage.inputTokens - usage.outputTokens
+  );
+  const billableOutput = usage.outputTokens + thinkingTokens;
 
   const usd =
     (nonCachedInput / 1_000_000) * pricing.input +
     (billableCached / 1_000_000) * pricing.cachedInput +
-    (usage.outputTokens / 1_000_000) * pricing.output;
+    (billableOutput / 1_000_000) * pricing.output;
 
   return Math.round(usd * fx * 1_000_000) / 1_000_000;
 }

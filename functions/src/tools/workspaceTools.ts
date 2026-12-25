@@ -47,6 +47,7 @@ import {
 } from "../utils/scheduleCollision.js";
 import {TraceRecorder} from "../handlers/traces.js";
 import {createPendingResearchJob} from "../handlers/research.js";
+import {createPendingGmailResearchJob} from "../handlers/gmailResearch.js";
 import {createUserRoutine} from "../handlers/routines.js";
 import {
   containsSensitiveSecret,
@@ -260,6 +261,37 @@ const TOOL_DECLARATIONS: Record<string, FunctionDeclaration> = {
         dueIso: {type: Type.STRING, description: "Updated due ISO-8601"},
       },
       required: ["taskId"],
+    },
+  },
+  propose_gmail_research: {
+    name: "propose_gmail_research",
+    description:
+      "Propose a background Deep Gmail Research job when the user asks to " +
+      "scan many emails (e.g., an entire year like 2026 or hundreds of " +
+      "messages) and produce a local report document. Never try to loop " +
+      "search_gmail over a whole year — propose this job instead!",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "Short Hebrew report title (e.g. 'שירותים בתשלום 2026')",
+        },
+        userPrompt: {
+          type: Type.STRING,
+          description: "Full analysis instruction describing what to extract",
+        },
+        gmailQuery: {
+          type: Type.STRING,
+          description:
+            "Gmail search query (e.g. 'after:2026/01/01 before:2027/01/01')",
+        },
+        maxEmails: {
+          type: Type.INTEGER,
+          description: "Max emails to scan (50-2000, default 2000)",
+        },
+      },
+      required: ["title", "userPrompt", "gmailQuery"],
     },
   },
   propose_research_job: {
@@ -527,6 +559,11 @@ const TOOL_REQUIREMENTS: Record<
     minLevel: "read",
     allowedScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
   },
+  propose_gmail_research: {
+    service: "gmail",
+    minLevel: "read",
+    allowedScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+  },
   read_gmail_thread: {
     service: "gmail",
     minLevel: "read",
@@ -785,6 +822,38 @@ export async function executeWorkspaceTool(
     );
     logAction("tool.executed", {userId, toolName, resultCount: answer ? 1 : 0});
     return wrapUntrustedData("web_search", {answer});
+  }
+
+  if (toolName === "propose_gmail_research") {
+    const args = (rawArgs ?? {}) as Record<string, unknown>;
+    const title = String(args.title ?? "").trim();
+    const userPrompt = String(args.userPrompt ?? "").trim();
+    const gmailQuery = String(args.gmailQuery ?? "").trim();
+    const maxEmails = Number(args.maxEmails ?? 2000);
+    if (!title || !userPrompt || !gmailQuery) {
+      return JSON.stringify({error: "INVALID_ARGUMENTS"});
+    }
+    const job = await createPendingGmailResearchJob(
+      deps.db,
+      userId,
+      title,
+      userPrompt,
+      gmailQuery,
+      Number.isFinite(maxEmails) ? maxEmails : 2000
+    );
+    deps.traceRecorder?.addStep(
+      "outbound",
+      `נוצר דו״ח Gmail ממוקד "${title}" (${job.gmailQuery}) וממתין לאישור.`
+    );
+    return JSON.stringify({
+      status: "awaiting_user_approval",
+      jobId: job.jobId,
+      gmailQuery: job.gmailQuery,
+      maxEmails: job.maxEmails,
+      message:
+        "Deep Gmail Research job proposed. Tell the user to click " +
+        "'התחל סריקה' in the card above the input box.",
+    });
   }
 
   if (toolName === "propose_research_job") {

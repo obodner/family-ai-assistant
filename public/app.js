@@ -5,10 +5,13 @@
   const appShell = document.getElementById("app-shell");
   const chatCard = document.getElementById("chat-card");
   const docsCard = document.getElementById("docs-card");
+  const connectorsCard = document.getElementById("connectors-card");
   const settingsCard = document.getElementById("settings-card");
   const tabChat = document.getElementById("tab-chat");
   const tabDocs = document.getElementById("tab-docs");
+  const tabConnectors = document.getElementById("tab-connectors");
   const tabSettings = document.getElementById("tab-settings");
+  const connectorsFeedbackEl = document.getElementById("connectors-feedback");
   const navMenuBadge = document.getElementById("nav-menu-badge");
   const navUpdateDot = document.getElementById("nav-update-dot");
   const navRefreshBtn = document.getElementById("nav-refresh-btn");
@@ -77,6 +80,143 @@
     updateBanner.addEventListener("click", triggerAppReload);
   }
   const receiptBatchesPanel = document.getElementById("receipt-batches-panel");
+  const gmailResearchPanel = document.getElementById("gmail-research-panel");
+  let gmailResearchPollTimer = null;
+  let gmailResearchWasRunning = false;
+
+  async function refreshGmailResearchJobs() {
+    if (!gmailResearchPanel) return;
+    try {
+      const res = await fetch("/assistant/api/gmail-research/open", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      const quota = data.monthlyQuota || {used: 0, limit: 10};
+      renderGmailResearchJobs(jobs, quota);
+      const anyRunning = jobs.some((j) => j.status === "running");
+      if (gmailResearchWasRunning && !anyRunning) {
+        loadChatHistory();
+      }
+      gmailResearchWasRunning = anyRunning;
+      if (anyRunning && !gmailResearchPollTimer) {
+        gmailResearchPollTimer = setTimeout(() => {
+          gmailResearchPollTimer = null;
+          refreshGmailResearchJobs();
+        }, 3000);
+      } else if (!anyRunning && gmailResearchPollTimer) {
+        clearTimeout(gmailResearchPollTimer);
+        gmailResearchPollTimer = null;
+      }
+    } catch (_err) {
+      // ignore transient network errors
+    }
+  }
+
+  function renderGmailResearchJobs(jobs, quota) {
+    if (!gmailResearchPanel) return;
+    gmailResearchPanel.textContent = "";
+    if (!jobs || jobs.length === 0) {
+      gmailResearchPanel.classList.add("hidden");
+      return;
+    }
+    gmailResearchPanel.classList.remove("hidden");
+
+    const stageLabels = {
+      queued: "ממתין בתור...",
+      listing: "מאתר מיילים...",
+      fetching_meta: "קורא כותרות מיילים...",
+      analyzing: "מנתח ממצאים...",
+      fetching_bodies: "בודק גוף מיילים רלוונטיים...",
+      extracting_pdfs: "מפענח קובצי PDF מצורפים...",
+      synthesizing: "מסכם דו״ח למסמך...",
+      done: "הושלם",
+    };
+
+    for (const job of jobs) {
+      const card = document.createElement("div");
+      card.className = "batch-card";
+
+      const head = document.createElement("div");
+      head.className = "batch-card-head";
+      const title = document.createElement("div");
+      title.className = "batch-card-title";
+      title.textContent = `📧 ${job.title}`;
+      head.appendChild(title);
+      card.appendChild(head);
+
+      const summary = document.createElement("div");
+      summary.className = "batch-card-summary";
+      if (job.status === "running") {
+        const p = job.progress || {};
+        const countStr = p.total > 0 ? ` (${p.scanned || 0}/${p.total})` : "";
+        const pdfStr =
+          p.pdfsExtracted > 0 ? ` · ${p.pdfsExtracted} PDF` : "";
+        summary.textContent =
+          `⏳ ${stageLabels[job.stage] || "מעבד..."}${countStr}${pdfStr}`;
+      } else {
+        summary.textContent =
+          `שאילתה: ${job.gmailQuery} · עד ${job.maxEmails} מיילים · ` +
+          `מכסה חודשית: ${quota.used}/${quota.limit}`;
+      }
+      card.appendChild(summary);
+
+      const actions = document.createElement("div");
+      actions.className = "batch-card-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-sm ghost";
+      cancelBtn.textContent =
+        job.status === "running" ? "בטל סריקה" : "ביטול";
+      cancelBtn.addEventListener("click", async () => {
+        cancelBtn.disabled = true;
+        const r = await fetch(
+          `/assistant/api/gmail-research/${encodeURIComponent(job.jobId)}/cancel`,
+          {method: "POST", credentials: "same-origin"}
+        );
+        if (r.ok) {
+          showBanner("סריקת ה-Gmail בוטלה.", false);
+          await refreshGmailResearchJobs();
+        } else {
+          showBanner("שגיאה בביטול הסריקה.", true);
+          cancelBtn.disabled = false;
+        }
+      });
+      actions.appendChild(cancelBtn);
+
+      if (job.status === "pending") {
+        const startBtn = document.createElement("button");
+        startBtn.type = "button";
+        startBtn.className = "btn btn-sm primary";
+        startBtn.textContent = "▶ התחל סריקה";
+        startBtn.addEventListener("click", async () => {
+          startBtn.disabled = true;
+          cancelBtn.disabled = true;
+          startBtn.textContent = "מתחיל...";
+          const r = await fetch(
+            `/assistant/api/gmail-research/${encodeURIComponent(job.jobId)}/start`,
+            {method: "POST", credentials: "same-origin"}
+          );
+          if (r.ok) {
+            showBanner("סריקת ה-Gmail יצאה לדרך! אפשר להמשיך כרגיל.", false);
+            await refreshGmailResearchJobs();
+          } else {
+            const err = await r.json().catch(() => ({}));
+            showBanner(err.error || "שגיאה בהפעלת הסריקה.", true);
+            startBtn.disabled = false;
+            cancelBtn.disabled = false;
+            startBtn.textContent = "▶ התחל סריקה";
+          }
+        });
+        actions.appendChild(startBtn);
+      }
+
+      card.appendChild(actions);
+      gmailResearchPanel.appendChild(card);
+    }
+  }
   const batchQueueBar = document.getElementById("batch-queue-bar");
   const batchQueueChips = document.getElementById("batch-queue-chips");
   const batchQueueCount = document.getElementById("batch-queue-count");
@@ -663,39 +803,7 @@
   }
 
   async function loadReceiptSyncRuns() {
-    if (!receiptSyncRunsSection || !receiptSyncRunsList) return;
-    try {
-      const res = await fetch("/assistant/api/receipts/sync/runs", {
-        credentials: "same-origin",
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      const runs = Array.isArray(data.runs) ? data.runs : [];
-      if (runs.length === 0) {
-        receiptSyncRunsSection.classList.add("hidden");
-        return;
-      }
-      receiptSyncRunsSection.classList.remove("hidden");
-      receiptSyncRunsList.textContent = "";
-      for (const r of runs) {
-        const el = document.createElement("div");
-        el.className = "sync-run-item";
-        const tsMs = r.startedAt?._seconds ? r.startedAt._seconds * 1000 : Date.now();
-        const left = document.createElement("span");
-        left.textContent =
-          `${formatDateLabel(tsMs)} ${formatTimeLabel(tsMs)} · ` +
-          `${r.trigger === "scheduled" ? "אוטומטי" : "ידני"}`;
-        const right = document.createElement("span");
-        right.className = "muted";
-        right.textContent =
-          `נסרקו ${r.scanned || 0} · בתור ${r.queued || 0} · כפילויות ${r.skippedDuplicate || 0}`;
-        el.appendChild(left);
-        el.appendChild(right);
-        receiptSyncRunsList.appendChild(el);
-      }
-    } catch (_err) {
-      // ignore
-    }
+    if (receiptSyncRunsSection) receiptSyncRunsSection.classList.add("hidden");
   }
 
   const navMenuWrap = document.getElementById("nav-menu-wrap");
@@ -895,16 +1003,79 @@
     });
   }
 
+  const TRUSTED_GOOGLE_LINK_LABELS = {
+    "drive.google.com": "פתח ב-Google Drive ↗",
+    "docs.google.com": "פתח ב-Google Docs ↗",
+    "calendar.google.com": "פתח ב-Google Calendar ↗",
+    "tasks.google.com": "פתח ב-Google Tasks ↗",
+  };
+
+  function getTrustedGoogleLinkLabel(rawUrl, preferredLabel) {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== "https:") return null;
+      const host = u.hostname.toLowerCase();
+      if (!TRUSTED_GOOGLE_LINK_LABELS[host]) return null;
+      let defaultLabel = TRUSTED_GOOGLE_LINK_LABELS[host];
+      if (host === "docs.google.com") {
+        if (u.pathname.startsWith("/spreadsheets/")) {
+          defaultLabel = "פתח ב-Google Sheets ↗";
+        } else if (u.pathname.startsWith("/presentation/")) {
+          defaultLabel = "פתח ב-Google Slides ↗";
+        }
+      }
+      if (preferredLabel && preferredLabel.trim()) {
+        const lbl = preferredLabel.trim();
+        return /^https?:\/\//i.test(lbl) ? defaultLabel : lbl;
+      }
+      return defaultLabel;
+    } catch (_err) {
+      return null;
+    }
+  }
+
   function renderSafeFormattedText(container, text) {
-    const parts = (text || "").split(/(\*\*[^*\n]+\*\*)/g);
+    const tokenRe =
+      /(\*\*[^*\n]+\*\*|\[[^\]]+\]\(https:\/\/[^)\s]+\)|https:\/\/[^\s<>"')]+)/g;
+    const parts = (text || "").split(tokenRe);
     for (const part of parts) {
+      if (!part) continue;
       if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
         const strong = document.createElement("strong");
         strong.textContent = part.slice(2, -2);
         container.appendChild(strong);
-      } else if (part) {
-        container.appendChild(document.createTextNode(part));
+        continue;
       }
+      const mdLinkMatch = part.match(/^\[([^\]]+)\]\((https:\/\/[^)\s]+)\)$/);
+      if (mdLinkMatch) {
+        const label = getTrustedGoogleLinkLabel(mdLinkMatch[2], mdLinkMatch[1]);
+        if (label) {
+          const a = document.createElement("a");
+          a.href = mdLinkMatch[2];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.className = "msg-link";
+          a.textContent = label;
+          container.appendChild(a);
+          continue;
+        }
+        container.appendChild(document.createTextNode(mdLinkMatch[1]));
+        continue;
+      }
+      if (part.startsWith("https://")) {
+        const label = getTrustedGoogleLinkLabel(part, "");
+        if (label) {
+          const a = document.createElement("a");
+          a.href = part;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.className = "msg-link";
+          a.textContent = label;
+          container.appendChild(a);
+          continue;
+        }
+      }
+      container.appendChild(document.createTextNode(part));
     }
   }
 
@@ -1481,16 +1652,101 @@
   let voiceStartMs = 0;
   let voiceCanceled = false;
 
-  function renderRichMarkdown(container, mdText) {
+  function parseTableRowCells(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map((c) => c.trim());
+  }
+
+  function isTableSeparatorLine(line) {
+    const cells = parseTableRowCells(line);
+    return (
+      cells.length > 0 &&
+      cells.every((c) => /^:?-{2,}:?$/.test(c))
+    );
+  }
+
+  function renderRichMarkdown(container, mdText, docTitle) {
     container.textContent = "";
     const lines = (mdText || "").split(/\r?\n/);
     let currentUl = null;
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
+    let skippedDuplicateTitle = false;
+    const normTitle = (docTitle || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
       if (!line) {
         currentUl = null;
         continue;
       }
+
+      // Horizontal rule
+      if (/^([-*_])\1{2,}$/.test(line)) {
+        currentUl = null;
+        const hr = document.createElement("hr");
+        hr.className = "doc-hr";
+        container.appendChild(hr);
+        continue;
+      }
+
+      // Markdown table: header row followed by | --- | --- | separator
+      if (
+        line.includes("|") &&
+        i + 1 < lines.length &&
+        lines[i + 1].includes("|") &&
+        isTableSeparatorLine(lines[i + 1])
+      ) {
+        currentUl = null;
+        const headers = parseTableRowCells(line);
+        const sepCells = parseTableRowCells(lines[i + 1]);
+        const aligns = sepCells.map((c) => {
+          if (c.startsWith(":") && c.endsWith(":")) return "center";
+          if (c.endsWith(":")) return "end";
+          return "start";
+        });
+        i += 2;
+
+        const wrap = document.createElement("div");
+        wrap.className = "doc-table-wrap";
+        const table = document.createElement("table");
+        table.className = "doc-table";
+        const thead = document.createElement("thead");
+        const headTr = document.createElement("tr");
+        headers.forEach((hText, colIdx) => {
+          const th = document.createElement("th");
+          if (aligns[colIdx]) th.style.textAlign = aligns[colIdx];
+          renderSafeFormattedText(th, hText);
+          headTr.appendChild(th);
+        });
+        thead.appendChild(headTr);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        while (i < lines.length && lines[i].trim().includes("|")) {
+          const rowLine = lines[i].trim();
+          if (!rowLine) break;
+          const cells = parseTableRowCells(rowLine);
+          const tr = document.createElement("tr");
+          headers.forEach((_, colIdx) => {
+            const td = document.createElement("td");
+            if (aligns[colIdx]) td.style.textAlign = aligns[colIdx];
+            renderSafeFormattedText(td, cells[colIdx] ?? "");
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+          i++;
+        }
+        i--;
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        continue;
+      }
+
       if (line.startsWith("### ")) {
         currentUl = null;
         const h3 = document.createElement("h3");
@@ -1498,8 +1754,14 @@
         container.appendChild(h3);
       } else if (line.startsWith("## ") || line.startsWith("# ")) {
         currentUl = null;
+        const headingText = line.replace(/^#{1,2}\s+/, "").trim();
+        const normHeading = headingText.toLowerCase().replace(/\s+/g, " ");
+        if (!skippedDuplicateTitle && normTitle && normHeading === normTitle) {
+          skippedDuplicateTitle = true;
+          continue;
+        }
         const h2 = document.createElement("h2");
-        renderSafeFormattedText(h2, line.replace(/^#{1,2}\s+/, ""));
+        renderSafeFormattedText(h2, headingText);
         container.appendChild(h2);
       } else if (line.startsWith("- ") || line.startsWith("* ")) {
         if (!currentUl) {
@@ -1841,6 +2103,7 @@
               d.pendingActions || [],
               d.pendingResearchJobs || []
             );
+            refreshGmailResearchJobs();
             stopReplyPolling();
             return;
           }
@@ -1940,6 +2203,7 @@
             data.pendingActions || [],
             data.pendingResearchJobs || []
           );
+          refreshGmailResearchJobs();
           const last = msgs[msgs.length - 1];
           if (last && last.role === "user") {
             startReplyPolling(msgs.length + 1);
@@ -2249,9 +2513,15 @@
       const txt = document.createElement("div");
       txt.className = "drive-file-text";
 
-      const nameEl = document.createElement("span");
+      const hasSafeUrl = f.webViewLink && /^https:\/\//.test(f.webViewLink);
+      const nameEl = document.createElement(hasSafeUrl ? "a" : "span");
       nameEl.className = "drive-file-name";
       nameEl.textContent = f.name;
+      if (hasSafeUrl) {
+        nameEl.href = f.webViewLink;
+        nameEl.target = "_blank";
+        nameEl.rel = "noopener noreferrer";
+      }
 
       const dateEl = document.createElement("span");
       dateEl.className = "muted drive-file-date";
@@ -2266,21 +2536,15 @@
       const actions = document.createElement("div");
       actions.className = "drive-file-actions";
 
-      if (f.webViewLink && /^https:\/\//.test(f.webViewLink)) {
-        const openLink = document.createElement("a");
-        openLink.className = "btn btn-sm ghost";
-        openLink.href = f.webViewLink;
-        openLink.target = "_blank";
-        openLink.rel = "noopener noreferrer";
-        openLink.textContent = "פתח ב-Google ↗";
-        actions.appendChild(openLink);
-      }
-
       const rmBtn = document.createElement("button");
       rmBtn.type = "button";
       rmBtn.className = "btn btn-sm danger";
       rmBtn.textContent = "הסר";
       rmBtn.addEventListener("click", async () => {
+        const confirmed = window.confirm(
+          `להסיר את הגישה לקובץ "${f.name}"?\nהקובץ המקורי יישאר ב-Google Drive שלך.`
+        );
+        if (!confirmed) return;
         rmBtn.disabled = true;
         const delRes = await fetch(
           `/assistant/api/drive/files/${encodeURIComponent(f.fileId)}`,
@@ -2655,7 +2919,7 @@
     docPrintable.classList.remove("hidden");
 
     docViewTitle.textContent = activeDoc.title;
-    renderRichMarkdown(docViewBody, activeDoc.content);
+    renderRichMarkdown(docViewBody, activeDoc.content, activeDoc.title);
     docViewSources.textContent = "";
     if (activeDoc.sources && activeDoc.sources.length > 0) {
       const h = document.createElement("strong");
@@ -2919,24 +3183,41 @@
     }
   }
 
-  tabChat.addEventListener("click", () => {
+  let connectorsFeedbackTimer = null;
+
+  function showConnectorsFeedback(message, isError) {
+    if (!connectorsFeedbackEl) return;
+    connectorsFeedbackEl.textContent = message;
+    connectorsFeedbackEl.className =
+      `prefs-feedback visible ${isError ? "err" : "ok"}`;
+    if (connectorsFeedbackTimer) clearTimeout(connectorsFeedbackTimer);
+    connectorsFeedbackTimer = setTimeout(() => {
+      connectorsFeedbackEl.classList.remove("visible");
+    }, 2200);
+  }
+
+  function setActivePortalTab(tab) {
     setNavMenuOpen(false);
-    tabChat.classList.add("active");
-    tabDocs.classList.remove("active");
-    tabSettings.classList.remove("active");
-    chatCard.classList.remove("hidden");
-    docsCard.classList.add("hidden");
-    settingsCard.classList.add("hidden");
+    tabChat.classList.toggle("active", tab === "chat");
+    tabDocs.classList.toggle("active", tab === "docs");
+    if (tabConnectors) {
+      tabConnectors.classList.toggle("active", tab === "connectors");
+    }
+    tabSettings.classList.toggle("active", tab === "settings");
+    chatCard.classList.toggle("hidden", tab !== "chat");
+    docsCard.classList.toggle("hidden", tab !== "docs");
+    if (connectorsCard) {
+      connectorsCard.classList.toggle("hidden", tab !== "connectors");
+    }
+    settingsCard.classList.toggle("hidden", tab !== "settings");
+  }
+
+  tabChat.addEventListener("click", () => {
+    setActivePortalTab("chat");
   });
 
   tabDocs.addEventListener("click", async () => {
-    setNavMenuOpen(false);
-    tabDocs.classList.add("active");
-    tabChat.classList.remove("active");
-    tabSettings.classList.remove("active");
-    docsCard.classList.remove("hidden");
-    chatCard.classList.add("hidden");
-    settingsCard.classList.add("hidden");
+    setActivePortalTab("docs");
     docsListView.classList.remove("hidden");
     docViewer.classList.add("hidden");
     await Promise.all([
@@ -2946,14 +3227,14 @@
     ]);
   });
 
+  if (tabConnectors) {
+    tabConnectors.addEventListener("click", () => {
+      setActivePortalTab("connectors");
+    });
+  }
+
   tabSettings.addEventListener("click", async () => {
-    setNavMenuOpen(false);
-    tabSettings.classList.add("active");
-    tabChat.classList.remove("active");
-    tabDocs.classList.remove("active");
-    settingsCard.classList.remove("hidden");
-    chatCard.classList.add("hidden");
-    docsCard.classList.add("hidden");
+    setActivePortalTab("settings");
     await loadRoutines();
     await loadMemories();
   });
@@ -3064,6 +3345,10 @@
 
   docDelBtn.addEventListener("click", async () => {
     if (!activeDoc) return;
+    const confirmed = window.confirm(
+      `למחוק לצמיתות את המסמך "${activeDoc.title || ""}"?`
+    );
+    if (!confirmed) return;
     const r = await fetch(
       `/assistant/api/documents/${encodeURIComponent(activeDoc.docId)}`,
       {method: "DELETE", credentials: "same-origin"}
@@ -3746,8 +4031,9 @@
     await loadPreferences();
   });
 
-  prefsForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
+  async function savePreferencesPayload(source) {
+    const notify =
+      source === "connectors" ? showConnectorsFeedback : showPrefsFeedback;
     const res = await fetch("/assistant/api/preferences", {
       method: "POST",
       credentials: "same-origin",
@@ -3801,7 +4087,7 @@
         savedData.preferences?.calendarLevel !== "off" ||
         savedData.preferences?.tasksLevel !== "off";
       if (!isGoogleConnected && anyGoogleSelected) {
-        showPrefsFeedback("מעביר לחיבור חשבון Google...", false);
+        notify("מעביר לחיבור חשבון Google...", false);
         window.location.href = "/assistant/oauth/start";
         return;
       }
@@ -3812,19 +4098,34 @@
         savedData.preferences?.tasksLevel === "act" &&
         !upgradeTasksLink.classList.contains("hidden");
       if (needsCalUpgrade) {
-        showPrefsFeedback("מעביר לאישור כתיבה ליומן ב-Google...", false);
+        notify("מעביר לאישור כתיבה ליומן ב-Google...", false);
         window.location.href = "/assistant/oauth/start?upgrade=calendar_act";
         return;
       }
       if (needsTasksUpgrade) {
-        showPrefsFeedback("מעביר לאישור כתיבה למשימות ב-Google...", false);
+        notify("מעביר לאישור כתיבה למשימות ב-Google...", false);
         window.location.href = "/assistant/oauth/start?upgrade=tasks_act";
         return;
       }
-      showPrefsFeedback("ההגדרות נשמרו בהצלחה.", false);
+      notify(
+        source === "connectors" ? "נשמר אוטומטית ✓" : "ההגדרות נשמרו בהצלחה.",
+        false
+      );
     } else {
-      showPrefsFeedback("שמירת ההגדרות נכשלה.", true);
+      notify("שמירת ההגדרות נכשלה.", true);
     }
+  }
+
+  prefsForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await savePreferencesPayload("settings");
+  });
+
+  [levelGmail, levelCalendar, levelTasks, levelDrive].forEach((sel) => {
+    if (!sel) return;
+    sel.addEventListener("change", () => {
+      savePreferencesPayload("connectors");
+    });
   });
 
   disconnectBtn.addEventListener("click", async () => {
@@ -3916,7 +4217,12 @@
   }
 
   hydrateFromChatCache();
-  Promise.all([loadPreferences(), loadChatHistory(), refreshPendingBatches()]);
+  Promise.all([
+    loadPreferences(),
+    loadChatHistory(),
+    refreshPendingBatches(),
+    refreshGmailResearchJobs(),
+  ]);
   setInterval(() => {
     if (document.visibilityState === "visible") {
       checkForAppUpdate();

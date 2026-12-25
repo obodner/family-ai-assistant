@@ -36,6 +36,12 @@ import {
   sanitizeSheetCellValue,
 } from "../utils/expenseCategories.js";
 import {logAction} from "../utils/auditLog.js";
+import {
+  buildUsageAuditFields,
+  mergeTokenUsage,
+  TokenUsage,
+} from "../utils/costCalculator.js";
+import {recordMonthlyUsageAndCheckAlerts} from "../utils/budgetTracker.js";
 import {sanitizeError} from "../utils/sanitize.js";
 import {
   ensureExpensesYearFolder,
@@ -303,6 +309,8 @@ export async function processReceiptBatch(
 
   const extractor = deps.extractReceipt ?? extractReceiptFromAttachment;
   const items: ReceiptBatchItem[] = [...batchDoc.items];
+  let batchUsage: TokenUsage | undefined;
+  let lastModelUsed = "gemini-3.5-flash-lite";
 
   await runWithConcurrency(
     items,
@@ -345,6 +353,10 @@ export async function processReceiptBatch(
             mimeType,
             dataBase64,
             nowMs,
+            onUsage: (u, m) => {
+              batchUsage = batchUsage ? mergeTokenUsage(batchUsage, u) : u;
+              lastModelUsed = m;
+            },
           }),
           new Promise<never>((_, reject) =>
             setTimeout(
@@ -476,12 +488,21 @@ export async function processReceiptBatch(
     );
   }
 
+  const usageFields = buildUsageAuditFields(lastModelUsed, batchUsage);
   logAction("receipt_batch.extracted", {
     userId: payload.userId,
     batchId: payload.batchId,
     source: batchDoc.source,
     summary,
+    ...usageFields,
   });
+  if (batchUsage) {
+    await recordMonthlyUsageAndCheckAlerts(deps.db, {
+      userId: payload.userId,
+      model: lastModelUsed,
+      usage: batchUsage,
+    }).catch(() => undefined);
+  }
 
   return updated;
 }
@@ -1322,6 +1343,10 @@ export async function executeReceiptFolderSync(
     const folderId =
       prefs.receiptSourceFolderId || prefs.expensesReceiptsFolderId;
     if (!folderId) {
+      await userRef.collection("config").doc("preferences").set(
+        {receiptLastSyncMs: nowMs},
+        {merge: true}
+      );
       const done: ReceiptSyncRunDoc = {
         ...baseRun,
         finishedAt: Timestamp.fromMillis(nowMs),
@@ -1577,6 +1602,9 @@ export function isReceiptRoutineDue(
   nowMs: number
 ): boolean {
   if (!prefs.receiptRoutineEnabled) return false;
+  if (!prefs.receiptSourceFolderId && !prefs.expensesReceiptsFolderId) {
+    return false;
+  }
   const freq = prefs.receiptRoutineFrequency || "weekly";
   const timeStr = prefs.receiptRoutineTime || "09:00";
   const [targetH, targetM] = timeStr.split(":").map(Number);
