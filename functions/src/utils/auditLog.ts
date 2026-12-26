@@ -78,7 +78,25 @@ export type AuditEvent =
   | "drive.file_removed"
   | "trace.source_previewed"
   | "trace.purged_all"
-  | "budget.threshold_crossed";
+  | "budget.threshold_crossed"
+  | "space.created"
+  | "space.updated"
+  | "space.record_status_set"
+  | "space.record_acknowledged"
+  | "space.price_change_resolved"
+  | "space.record_added"
+  | "space.record_updated"
+  | "space.record_upserted"
+  | "space.pause_changed"
+  | "space.deleted"
+  | "space.scan_started"
+  | "space.scan_completed"
+  | "space.scan_failed"
+  | "space.sync_completed"
+  | "space.sync_auth_expired"
+  | "space.alert_sent"
+  | "space.routine_opted_in"
+  | "space.daily_check_completed";
 
 export interface AuditMetadata {
   userId?: string;
@@ -88,6 +106,15 @@ export interface AuditMetadata {
   docId?: string;
   routineId?: string;
   memoryId?: string;
+  spaceId?: string;
+  recordId?: string;
+  scope?: string;
+  recordStatus?: string;
+  target?: string;
+  decision?: string;
+  outcome?: string;
+  isPaused?: boolean;
+  linkedRoutineAction?: string;
   runKey?: string;
   durationSec?: number;
   byteSize?: number;

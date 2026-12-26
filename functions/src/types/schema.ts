@@ -616,6 +616,7 @@ export interface RoutineDoc {
   prompt: string;
   allowedSources: RoutineSource[];
   allowTaskProposals: boolean;
+  linkedSpaceId?: string | null;
   days: number[];
   time: string;
   tz: string;
@@ -1199,6 +1200,368 @@ export interface GmailResearchJobDoc {
   progress: GmailResearchProgress;
   docId?: string;
   errorMessage?: string;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+  expiresAt: Timestamp;
+}
+
+// ============================================================
+// Generic Spaces Engine (מרחבים) — Phase 1
+// ============================================================
+
+export const MAX_SPACES_PER_USER = 30;
+export const MAX_RECORDS_PER_SPACE = 500;
+export const MAX_FIELDS_PER_SPACE = 25;
+export const MAX_STATUSES_PER_SPACE = 10;
+
+export const SPACE_ICON_ALLOWLIST = [
+  "💳", "📌", "📅", "🎂", "🛒", "💰", "✈️", "🏠",
+  "🧵", "🎯", "📚", "💊", "🚗", "🧾", "⭐", "🗂️",
+  "🛠️", "🌱", "🎁", "🏋️", "🐶", "🍽️", "💡", "📦",
+] as const;
+
+export const SpaceIconSchema = z.enum(SPACE_ICON_ALLOWLIST);
+export type SpaceIcon = z.infer<typeof SpaceIconSchema>;
+
+export const SpaceScopeSchema = z.enum(["private", "family_shared"]);
+export type SpaceScope = z.infer<typeof SpaceScopeSchema>;
+
+export const SpaceColorSchema = z.enum([
+  "green", "amber", "red", "blue", "gray",
+]);
+export type SpaceColor = z.infer<typeof SpaceColorSchema>;
+
+export const SpaceFieldTypeSchema = z.enum([
+  "text", "number", "currency", "date", "select", "boolean", "note",
+]);
+export type SpaceFieldType = z.infer<typeof SpaceFieldTypeSchema>;
+
+export const SpaceFieldRoleSchema = z.enum([
+  "primaryAmount",
+  "currency",
+  "cadence",
+  "dueDate",
+  "secondaryDueDate",
+  "receiptDate",
+]);
+export type SpaceFieldRole = z.infer<typeof SpaceFieldRoleSchema>;
+
+export const SpaceFieldKeySchema = z
+  .string()
+  .regex(/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/, "Invalid field key");
+
+export const SpaceStatusKeySchema = z
+  .string()
+  .regex(/^[a-z][a-z0-9_]{1,39}$/, "Invalid status key");
+
+export const SpaceIdSchema = z
+  .string()
+  .regex(/^(subscriptions|sp_[a-z0-9]{8,24})$/, "Invalid spaceId");
+
+export const SpaceFieldDefSchema = z.object({
+  key: SpaceFieldKeySchema,
+  label: z.string().trim().min(1).max(60),
+  type: SpaceFieldTypeSchema,
+  role: SpaceFieldRoleSchema.optional(),
+  required: z.boolean().optional(),
+  options: z.array(z.object({
+    value: z.string().trim().min(1).max(40),
+    label: z.string().trim().min(1).max(40),
+  })).max(20).optional(),
+  showInCard: z.boolean().optional(),
+});
+export type SpaceFieldDef = z.infer<typeof SpaceFieldDefSchema>;
+
+export const SpaceStatusDefSchema = z.object({
+  key: SpaceStatusKeySchema,
+  label: z.string().trim().min(1).max(40),
+  color: SpaceColorSchema,
+  isDefaultNew: z.boolean().optional(),
+  isDefaultManual: z.boolean().optional(),
+  isArchived: z.boolean().optional(),
+});
+export type SpaceStatusDef = z.infer<typeof SpaceStatusDefSchema>;
+
+export const SummaryExcludedBucketKeySchema = z.enum([
+  "review", "yearly", "weekly", "foreign_currency", "usage_based",
+]);
+export type SummaryExcludedBucketKey = z.infer<
+  typeof SummaryExcludedBucketKeySchema
+>;
+
+export const SummaryConfigSchema = z.object({
+  mode: z.enum(["sum_by_role"]),
+  amountFieldKey: SpaceFieldKeySchema,
+  currencyFieldKey: SpaceFieldKeySchema.optional(),
+  cadenceFieldKey: SpaceFieldKeySchema.optional(),
+  includedStatuses: z.array(SpaceStatusKeySchema).min(1).max(10),
+  includedCadence: z.string().trim().min(1).max(40).optional(),
+  primaryCurrency: z.string().trim().min(1).max(10).optional(),
+  primaryLabelHe: z.string().trim().min(1).max(80),
+  excludedBuckets: z.array(z.object({
+    key: SummaryExcludedBucketKeySchema,
+    labelHe: z.string().trim().min(1).max(40),
+  })).max(10).optional(),
+});
+export type SummaryConfig = z.infer<typeof SummaryConfigSchema>;
+
+export const SpaceSectionDefSchema = z.object({
+  id: z.string().regex(/^[a-z0-9_-]{2,40}$/),
+  titleHe: z.string().trim().min(1).max(60),
+  statuses: z.array(SpaceStatusKeySchema).min(1).max(10).optional(),
+  includeFlagged: z.boolean().optional(),
+  dateRole: z.enum([
+    "dueDate", "secondaryDueDate", "nearest_of_due_dates",
+  ]).optional(),
+  withinDays: z.number().int().min(1).max(365).optional(),
+  excludeIdsFromPreviousSections: z.boolean().default(true),
+  sortOrder: z.enum(["date_asc", "date_desc", "new_first"]),
+  nullDateOrder: z.enum(["last", "first"]).default("last"),
+  maxItems: z.number().int().min(1).max(50).default(10),
+});
+export type SpaceSectionDef = z.infer<typeof SpaceSectionDefSchema>;
+
+export const CreateSpaceRequestSchema = z.object({
+  reservedId: z.enum(["subscriptions"]).optional(),
+  title: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(300).default(""),
+  icon: SpaceIconSchema.default("📌"),
+  scope: SpaceScopeSchema.default("private"),
+  familyId: z.string().trim().min(2).max(128).optional(),
+  syncPipelineId: z.string().regex(/^[a-z0-9_]{2,40}$/).optional(),
+  fields: z.array(SpaceFieldDefSchema).min(1).max(MAX_FIELDS_PER_SPACE),
+  statuses: z.array(SpaceStatusDefSchema).min(1).max(MAX_STATUSES_PER_SPACE),
+  summaryConfig: SummaryConfigSchema.optional(),
+  sections: z.array(SpaceSectionDefSchema).max(5).optional(),
+  noHardDelete: z.boolean().default(true),
+}).superRefine((val, ctx) => {
+  if (val.scope === "family_shared" && !val.familyId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "familyId is required when scope is family_shared",
+      path: ["familyId"],
+    });
+  }
+  if (val.reservedId && val.scope !== "private") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Reserved space IDs are only allowed for private spaces",
+      path: ["reservedId"],
+    });
+  }
+  const fieldKeys = new Set<string>();
+  for (const f of val.fields) {
+    if (f.key === "name" || f.key === "unknownNote") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Field key '${f.key}' is reserved on the record envelope`,
+        path: ["fields"],
+      });
+    }
+    if (fieldKeys.has(f.key)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Duplicate field key '${f.key}'`,
+        path: ["fields"],
+      });
+    }
+    fieldKeys.add(f.key);
+  }
+  const statusKeys = new Set<string>();
+  for (const s of val.statuses) {
+    if (statusKeys.has(s.key)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Duplicate status key '${s.key}'`,
+        path: ["statuses"],
+      });
+    }
+    statusKeys.add(s.key);
+  }
+});
+export type CreateSpaceRequest = z.infer<typeof CreateSpaceRequestSchema>;
+
+export const UpdateSpaceRequestSchema = z.object({
+  title: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(300).optional(),
+  icon: SpaceIconSchema.optional(),
+  fields: z.array(SpaceFieldDefSchema).min(1).max(MAX_FIELDS_PER_SPACE)
+    .optional(),
+  statuses: z.array(SpaceStatusDefSchema).min(1).max(MAX_STATUSES_PER_SPACE)
+    .optional(),
+  summaryConfig: SummaryConfigSchema.nullable().optional(),
+  sections: z.array(SpaceSectionDefSchema).max(5).nullable().optional(),
+  noHardDelete: z.boolean().optional(),
+  statusRemap: z.record(z.string(), SpaceStatusKeySchema).optional(),
+});
+export type UpdateSpaceRequest = z.infer<typeof UpdateSpaceRequestSchema>;
+
+export const SpaceFieldValueSchema = z.union([
+  z.string().max(500),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+export type SpaceFieldValue = z.infer<typeof SpaceFieldValueSchema>;
+
+export const AddSpaceRecordRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  status: SpaceStatusKeySchema.optional(),
+  unknownNote: z.string().trim().max(300).nullable().optional(),
+  fields: z.record(z.string(), SpaceFieldValueSchema).default({}),
+});
+
+export const UpdateSpaceRecordRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  unknownNote: z.string().trim().max(300).nullable().optional(),
+  fields: z.record(z.string(), SpaceFieldValueSchema).optional(),
+});
+
+export const SetRecordStatusRequestSchema = z.object({
+  status: SpaceStatusKeySchema,
+});
+
+export const AcknowledgeRecordRequestSchema = z.object({
+  target: z.enum(["new", "cancellation"]).default("new"),
+});
+
+export const ResolvePriceChangeRequestSchema = z.object({
+  decision: z.enum(["accept", "keep"]),
+});
+
+export const SetSpacePausedRequestSchema = z.object({
+  isPaused: z.boolean(),
+});
+
+export const DeleteSpaceRequestSchema = z.object({
+  confirm: z.literal(true),
+  linkedRoutineAction: z.enum(["pause", "delete"]).default("pause"),
+});
+
+export const UpsertRecordPayloadSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  seedKey: z.string().trim().min(1).max(160).nullable().optional(),
+  source: z.string().trim().min(1).max(40),
+  eventKind: z.enum([
+    "charge", "trial", "renewal_notice", "cancellation", "refund", "failed",
+  ]).default("charge"),
+  unknownNote: z.string().trim().max(300).nullable().optional(),
+  fields: z.record(z.string(), SpaceFieldValueSchema).default({}),
+  sourceMessageId: z.string().trim().max(128).nullable().optional(),
+  sourceSender: z.string().trim().max(120).nullable().optional(),
+});
+export type UpsertRecordPayload = z.infer<typeof UpsertRecordPayloadSchema>;
+
+export type UpsertRecordOutcome =
+  | "created"
+  | "priceChanged"
+  | "chargedAfterCancel"
+  | "cancellationDetected"
+  | "unchanged";
+
+export interface UpsertRecordResult {
+  outcome: UpsertRecordOutcome;
+  recordId: string | null;
+}
+
+export interface SpaceLastExternalUpdate {
+  source: string;
+  timestamp: Timestamp;
+}
+
+export interface SpaceLastSyncError {
+  code: string;
+  messageHe: string;
+  timestamp: Timestamp;
+}
+
+/**
+ * Firestore document:
+ *   users/{userId}/spaces/{spaceId}
+ *   family_shared/{familyId}/spaces/{spaceId}
+ */
+export interface SpaceMetaDoc {
+  id: string;
+  title: string;
+  description: string;
+  icon: SpaceIcon;
+  scope: SpaceScope;
+  familyId?: string;
+  createdBy: string;
+  syncPipelineId?: string;
+  linkedRoutineId?: string | null;
+  fields: SpaceFieldDef[];
+  statuses: SpaceStatusDef[];
+  summaryConfig?: SummaryConfig | null;
+  sections?: SpaceSectionDef[] | null;
+  noHardDelete: boolean;
+  isPaused: boolean;
+  lastExternalUpdate?: SpaceLastExternalUpdate | null;
+  lastSuccessfulSyncAt?: Timestamp | null;
+  lastSyncError?: SpaceLastSyncError | null;
+  recordCount: number;
+  newCount: number;
+  flagCount: number;
+  statusCounts: Record<string, number>;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+/**
+ * Firestore document:
+ *   users/{userId}/spaces/{spaceId}/records/{recordId}
+ *   family_shared/{familyId}/spaces/{spaceId}/records/{recordId}
+ */
+export interface SpaceRecordDoc {
+  id: string;
+  name: string;
+  unknownNote: string | null;
+  seedKey: string | null;
+  status: string;
+  fields: Record<string, SpaceFieldValue>;
+  createdSource: string;
+  userEditedFields: string[];
+  isNew: boolean;
+  priceChanged: boolean;
+  detectedAmount: number | null;
+  detectedCurrency: string | null;
+  dismissedAmount: number | null;
+  dismissedCurrency: string | null;
+  chargedAfterCancel: boolean;
+  cancellationDetected: boolean;
+  lastSourceMessageId: string | null;
+  lastSourceSender: string | null;
+  lastUpdatedAt: Timestamp;
+  createdAt: Timestamp;
+}
+
+// ============================================================
+// Spaces Phase 2 — Subscriptions Scan Jobs
+// ============================================================
+
+export type SpaceScanStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partial_rate_limited"
+  | "auth_expired"
+  | "failed";
+
+/**
+ * Firestore document: spaces_scan_jobs/{jobId} (Admin SDK only, 7-day TTL)
+ */
+export interface SpaceScanJobDoc {
+  jobId: string;
+  userId: string;
+  spaceId: string;
+  status: SpaceScanStatus;
+  scanned: number;
+  total: number;
+  createdCount: number;
+  priceChangedCount: number;
+  chargedAfterCancelCount: number;
+  cancellationDetectedCount: number;
+  errorMessageHe?: string | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
   expiresAt: Timestamp;

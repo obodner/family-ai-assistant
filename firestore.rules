@@ -87,6 +87,12 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Generic Spaces Engine (owner read; Admin SDK writes enforce zod & invariants)
+      match /spaces/{spaceId}/{document=**} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
+
       // Batch receipt staging, dedup ledger & sync history (Admin SDK only)
       match /receipt_batches/{batchId} {
         allow read, write: if false;
@@ -125,9 +131,15 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Shared family space (lists, events)
+    // Shared family space (lists, events) — EXCLUDE spaces (Admin SDK writes only)
     match /family_shared/{familyId}/{subcollection}/{docId} {
-      allow read, write: if isFamilyMember(familyId);
+      allow read, write: if isFamilyMember(familyId) && subcollection != 'spaces';
+    }
+
+    // Family-Shared Spaces (active family member read; Admin SDK writes)
+    match /family_shared/{familyId}/spaces/{spaceId}/{document=**} {
+      allow read: if isFamilyMember(familyId);
+      allow write: if false;
     }
 
     // Backend-only auth collections (explicitly locked down)
@@ -156,6 +168,10 @@ service cloud.firestore {
     }
 
     match /gmail_research_jobs/{jobId} {
+      allow read, write: if false;
+    }
+
+    match /spaces_scan_jobs/{jobId} {
       allow read, write: if false;
     }
 

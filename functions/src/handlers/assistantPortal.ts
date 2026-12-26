@@ -75,6 +75,19 @@ import {
   RoutineTaskPayload,
   runRoutineSchedulerTick,
 } from "./routines.js";
+import {
+  handleAcknowledgeSpaceRecord,
+  handleAddSpaceRecord,
+  handleCreateSpace,
+  handleDeleteSpace,
+  handleListSpaceRecords,
+  handleListSpaces,
+  handleResolveSpacePriceChange,
+  handleSetSpacePaused,
+  handleSetSpaceRecordStatus,
+  handleUpdateSpace,
+  handleUpdateSpaceRecord,
+} from "./spaces.js";
 import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
 import {
   handleGetTrace,
@@ -612,6 +625,87 @@ export function createAssistantApp(
     )(req, res)
   );
   app.get("/assistant/api/routines", wrap(handleListRoutines));
+  // Generic Spaces Engine (Phase 1)
+  app.get("/assistant/api/spaces", wrap(handleListSpaces));
+  app.post("/assistant/api/spaces", wrap(handleCreateSpace));
+  app.patch(
+    "/assistant/api/spaces/:spaceId",
+    (req, res) => wrap((r, s, d) =>
+      handleUpdateSpace(r, s, d, req.params.spaceId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/spaces/:spaceId/pause",
+    (req, res) => wrap((r, s, d) =>
+      handleSetSpacePaused(r, s, d, req.params.spaceId)
+    )(req, res)
+  );
+  app.delete(
+    "/assistant/api/spaces/:spaceId",
+    (req, res) => wrap((r, s, d) =>
+      handleDeleteSpace(r, s, d, req.params.spaceId)
+    )(req, res)
+  );
+  app.get(
+    "/assistant/api/spaces/:spaceId/records",
+    (req, res) => wrap((r, s, d) =>
+      handleListSpaceRecords(r, s, d, req.params.spaceId)
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/spaces/:spaceId/records",
+    (req, res) => wrap((r, s, d) =>
+      handleAddSpaceRecord(r, s, d, req.params.spaceId)
+    )(req, res)
+  );
+  app.patch(
+    "/assistant/api/spaces/:spaceId/records/:recordId",
+    (req, res) => wrap((r, s, d) =>
+      handleUpdateSpaceRecord(
+        r,
+        s,
+        d,
+        req.params.spaceId,
+        req.params.recordId
+      )
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/spaces/:spaceId/records/:recordId/status",
+    (req, res) => wrap((r, s, d) =>
+      handleSetSpaceRecordStatus(
+        r,
+        s,
+        d,
+        req.params.spaceId,
+        req.params.recordId
+      )
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/spaces/:spaceId/records/:recordId/acknowledge",
+    (req, res) => wrap((r, s, d) =>
+      handleAcknowledgeSpaceRecord(
+        r,
+        s,
+        d,
+        req.params.spaceId,
+        req.params.recordId
+      )
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/spaces/:spaceId/records/:recordId/resolve-price",
+    (req, res) => wrap((r, s, d) =>
+      handleResolveSpacePriceChange(
+        r,
+        s,
+        d,
+        req.params.spaceId,
+        req.params.recordId
+      )
+    )(req, res)
+  );
   app.post("/assistant/api/receipts/batch", wrap(handleCreateReceiptBatch));
   app.get(
     "/assistant/api/receipts/batches/pending",

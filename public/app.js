@@ -5,9 +5,11 @@
   const appShell = document.getElementById("app-shell");
   const chatCard = document.getElementById("chat-card");
   const docsCard = document.getElementById("docs-card");
+  const spacesCard = document.getElementById("spaces-card");
   const connectorsCard = document.getElementById("connectors-card");
   const settingsCard = document.getElementById("settings-card");
   const tabChat = document.getElementById("tab-chat");
+  const tabSpaces = document.getElementById("tab-spaces");
   const tabDocs = document.getElementById("tab-docs");
   const tabConnectors = document.getElementById("tab-connectors");
   const tabSettings = document.getElementById("tab-settings");
@@ -3199,12 +3201,14 @@
   function setActivePortalTab(tab) {
     setNavMenuOpen(false);
     tabChat.classList.toggle("active", tab === "chat");
+    if (tabSpaces) tabSpaces.classList.toggle("active", tab === "spaces");
     tabDocs.classList.toggle("active", tab === "docs");
     if (tabConnectors) {
       tabConnectors.classList.toggle("active", tab === "connectors");
     }
     tabSettings.classList.toggle("active", tab === "settings");
     chatCard.classList.toggle("hidden", tab !== "chat");
+    if (spacesCard) spacesCard.classList.toggle("hidden", tab !== "spaces");
     docsCard.classList.toggle("hidden", tab !== "docs");
     if (connectorsCard) {
       connectorsCard.classList.toggle("hidden", tab !== "connectors");
@@ -3215,6 +3219,15 @@
   tabChat.addEventListener("click", () => {
     setActivePortalTab("chat");
   });
+
+  if (tabSpaces) {
+    tabSpaces.addEventListener("click", async () => {
+      setActivePortalTab("spaces");
+      if (window.TikTakSpaces && typeof window.TikTakSpaces.open === "function") {
+        await window.TikTakSpaces.open();
+      }
+    });
+  }
 
   tabDocs.addEventListener("click", async () => {
     setActivePortalTab("docs");

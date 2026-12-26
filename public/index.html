@@ -15,7 +15,7 @@
     href="https://fonts.googleapis.com/css2?family=Playpen+Sans+Hebrew:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/styles.css?v=65" />
+  <link rel="stylesheet" href="/styles.css?v=66" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://apis.google.com/js/api.js" async defer></script>
 </head>
@@ -62,6 +62,7 @@
             <span>✨ צ׳אט</span>
             <span id="tab-chat-badge" class="nav-badge-inline hidden">0</span>
           </button>
+          <button id="tab-spaces" class="tab" type="button" role="menuitem">🧩 מרחבים</button>
           <button id="tab-docs" class="tab" type="button" role="menuitem">📁 מסמכים</button>
           <button id="tab-connectors" class="tab" type="button" role="menuitem">🔗 חיבורים</button>
           <button id="tab-settings" class="tab" type="button" role="menuitem">⚙️ הגדרות</button>
@@ -521,8 +522,58 @@
           <div id="routines-list" class="routines-list"></div>
         </div>
       </section>
+
+      <section id="spaces-card" class="card spaces-card hidden">
+        <div id="spaces-library-view" class="spaces-view">
+          <div class="spaces-header">
+            <div>
+              <h2>מרחבים</h2>
+              <p class="muted">מיני-אפליקציות חיות שמתעדכנות ושומרות את הבחירות שלך.</p>
+            </div>
+            <button id="spaces-create-btn" class="btn primary btn-sm" type="button">+ מרחב חדש</button>
+          </div>
+          <div id="spaces-feedback" class="prefs-feedback" role="status"></div>
+          <div id="spaces-grid" class="spaces-grid"></div>
+        </div>
+
+        <div id="space-detail-view" class="spaces-view hidden">
+          <div class="space-detail-head">
+            <button id="space-back-btn" class="btn ghost btn-sm" type="button">→ מרחבים</button>
+            <div class="space-detail-actions">
+              <button id="space-add-record-btn" class="btn primary btn-sm" type="button">+ הוסף פריט</button>
+              <div class="space-menu-wrap">
+                <button id="space-menu-btn" class="btn ghost btn-sm" type="button" aria-label="פעולות מרחב">⋯</button>
+                <div id="space-menu" class="space-menu hidden" role="menu">
+                  <button id="space-toggle-pause-btn" type="button" role="menuitem">השהה מרחב</button>
+                  <button id="space-delete-btn" class="danger-text" type="button" role="menuitem">מחק מרחב</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="space-detail-title-row" class="space-detail-title-row"></div>
+          <div id="space-paused-banner" class="space-banner paused hidden">
+            <span>המרחב מושהה — עדכונים אוטומטיים והתראות כבויים</span>
+            <button id="space-resume-inline-btn" class="btn btn-sm primary" type="button">המשך עדכונים</button>
+          </div>
+          <div id="space-sync-error-banner" class="space-banner error hidden"></div>
+          <div id="space-summary" class="space-summary hidden"></div>
+          <div id="space-sections" class="space-sections"></div>
+          <div id="space-status-pills" class="space-status-pills"></div>
+          <div id="space-records-list" class="space-records-list"></div>
+        </div>
+      </section>
     </section>
   </main>
+
+  <div id="space-modal" class="space-modal hidden" role="dialog" aria-modal="true">
+    <div class="space-modal-card">
+      <div class="space-modal-head">
+        <h3 id="space-modal-title"></h3>
+        <button id="space-modal-close" class="btn btn-sm ghost" type="button">✕</button>
+      </div>
+      <div id="space-modal-body" class="space-modal-body"></div>
+    </div>
+  </div>
 
   <div id="receipt-preview-modal" class="receipt-preview-modal hidden" role="dialog" aria-modal="true" aria-label="תצוגת קבלה">
     <div class="receipt-preview-card">
@@ -537,6 +588,7 @@
     </div>
   </div>
 
-  <script src="/app.js?v=65" defer></script>
+  <script src="/app.js?v=66" defer></script>
+  <script src="/spaces.js?v=1" defer></script>
 </body>
 </html>
