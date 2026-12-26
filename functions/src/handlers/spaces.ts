@@ -625,6 +625,21 @@ export async function createSpace(
   // Explicit recreate clears tombstone for reserved IDs (e.g. subscriptions)
   if (input.reservedId) {
     await setSpaceTombstone(ctx.db, ctx.userId, input.reservedId, false, nowMs);
+    // Re-attach orphaned subscriptions routine (preserve enabled state)
+    if (input.reservedId === "subscriptions") {
+      const rSnap = await ctx.db
+        .collection(`users/${ctx.userId}/routines`)
+        .where("title", "==", "עדכון מעקב מינויים מה־Gmail")
+        .get();
+      if (rSnap.docs.length > 0) {
+        const routineDoc = rSnap.docs[0];
+        await Promise.all([
+          ref.update({linkedRoutineId: routineDoc.id}),
+          routineDoc.ref.update({linkedSpaceId: "subscriptions"}),
+        ]);
+        meta.linkedRoutineId = routineDoc.id;
+      }
+    }
   }
 
   logAction("space.created", {

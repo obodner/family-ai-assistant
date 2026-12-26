@@ -96,7 +96,8 @@ export type AuditEvent =
   | "space.sync_auth_expired"
   | "space.alert_sent"
   | "space.routine_opted_in"
-  | "space.daily_check_completed";
+  | "space.daily_check_completed"
+  | "space.promoted_from_routine";
 
 export interface AuditMetadata {
   userId?: string;

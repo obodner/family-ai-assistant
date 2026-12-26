@@ -66,12 +66,14 @@ const GMAIL_META_CONCURRENCY = 6;
 const MAX_PDF_EXTRACTIONS = 20;
 const MAX_PDF_BYTES = 2 * 1024 * 1024;
 const PDF_EXTRACT_CONCURRENCY = 3;
-const SCAN_CHUNK_SIZE = 80;
+const SCAN_CHUNK_SIZE = 40;
+const MAX_FULL_BODY_FETCHES = 100;
 const SCAN_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ALERT_WINDOW_DAYS = 14;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_LOCATION = "eu";
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_PASS2_MODEL = "gemini-3.8-flash";
 const ALERTS_DOC_PATH = "runtime/space_alerts";
 
 export const SUBSCRIPTIONS_SPACE_DEFINITION: CreateSpaceRequest = {
@@ -751,8 +753,10 @@ function decodeBase64Url(data: string): string {
  */
 function stripHtml(html: string): string {
   return html
+    .replace(/<head[\s\S]*?<\/head>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
@@ -812,7 +816,7 @@ function extractGmailBodyAndPdf(part: GmailMimePart | undefined): {
   const combined = (plain || stripHtml(html))
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 2200);
+    .slice(0, 4000);
   return {body: combined, hasPdf, pdfRefs};
 }
 
@@ -822,17 +826,19 @@ function extractGmailBodyAndPdf(part: GmailMimePart | undefined): {
  * @param {SubscriptionsWorkerDeps} deps Worker dependencies.
  * @param {GmailMetaItem[]} chunk Gmail metadata chunk.
  * @param {Function} onUsage Optional token usage callback.
+ * @param {string} modelOverride Optional model override for Pass 2 accuracy.
  * @return {Promise<ExtractedSubscriptionItem[]>} Validated extracted items.
  */
 async function extractSubscriptionsChunk(
   deps: SubscriptionsWorkerDeps,
   chunk: GmailMetaItem[],
-  onUsage?: (usage: TokenUsage, model: string) => void
+  onUsage?: (usage: TokenUsage, model: string) => void,
+  modelOverride?: string
 ): Promise<ExtractedSubscriptionItem[]> {
   if (deps.extractItems) {
     return deps.extractItems(chunk);
   }
-  const model = deps.vertexModel ?? DEFAULT_MODEL;
+  const model = modelOverride ?? deps.vertexModel ?? DEFAULT_MODEL;
   const ai = new GoogleGenAI({
     vertexai: true,
     project: deps.projectId,
@@ -1122,7 +1128,7 @@ export async function processSubscriptionSyncJob(
     }
 
     // Pass 2: Selective full-body fetch for items missing amount/cadence or
-    // generic app-store names (max 60 messages)
+    // generic app-store names (newest-first, max 100 messages)
     const metaById = new Map(metas.map((m) => [m.id, m]));
     const needsBodyIds = Array.from(
       new Set(
@@ -1137,9 +1143,14 @@ export async function processSubscriptionSyncJob(
               genericStore
             );
           })
+          .sort((a, b) =>
+            (b.receiptDate || "0000-00-00").localeCompare(
+              a.receiptDate || "0000-00-00"
+            )
+          )
           .map((it) => it.messageId!)
       )
-    ).slice(0, 60);
+    ).slice(0, MAX_FULL_BODY_FETCHES);
 
     const enrichedMetas: GmailMetaItem[] = [];
     for (
@@ -1175,9 +1186,14 @@ export async function processSubscriptionSyncJob(
 
     const enrichedIdSet = new Set(enrichedMetas.map((m) => m.id));
     const extractedPass2: ExtractedSubscriptionItem[] = [];
-    for (let i = 0; i < enrichedMetas.length; i += 15) {
-      const chunk = enrichedMetas.slice(i, i + 15);
-      const chunkItems = await extractSubscriptionsChunk(deps, chunk, onUsage);
+    for (let i = 0; i < enrichedMetas.length; i += 10) {
+      const chunk = enrichedMetas.slice(i, i + 10);
+      const chunkItems = await extractSubscriptionsChunk(
+        deps,
+        chunk,
+        onUsage,
+        DEFAULT_PASS2_MODEL
+      );
       extractedPass2.push(...chunkItems);
     }
 
@@ -1266,12 +1282,14 @@ export async function processSubscriptionSyncJob(
       );
     }
 
-    // Emit token & NIS cost metrics so GCP Monitoring widgets stay populated
+    // Emit token, NIS cost & latency metrics for GCP Monitoring widgets
     if (totalUsage.totalTokens > 0) {
       const usageFields = buildUsageAuditFields(trackModel, totalUsage);
+      const durationMs = Math.max(0, Date.now() - nowMs);
       logAction("llm.turn.completed", {
         userId: payload.userId,
         model: trackModel,
+        durationMs,
         ...usageFields,
       });
       await recordMonthlyUsageAndCheckAlerts(

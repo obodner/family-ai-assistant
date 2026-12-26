@@ -948,6 +948,42 @@
 
       const submitBtn = el("button", "btn primary", "צור מרחב");
       submitBtn.type = "submit";
+
+      let scopeSelect = null;
+      let familyIdSelect = null;
+      const scopeWrap = el("div", "");
+      apiFetch(`${API_BASE}/families`).then((famData) => {
+        const fams = famData.families || [];
+        if (!fams.length) return;
+        const sLbl = el("label", "space-form-field");
+        sLbl.appendChild(el("span", "", "שיתוף"));
+        scopeSelect = document.createElement("select");
+        const privOpt = el("option", "", "פרטי (שלי בלבד)");
+        privOpt.value = "private";
+        const famOpt = el("option", "", "משותף למשפחה");
+        famOpt.value = "family_shared";
+        scopeSelect.appendChild(privOpt);
+        scopeSelect.appendChild(famOpt);
+        sLbl.appendChild(scopeSelect);
+        scopeWrap.appendChild(sLbl);
+
+        if (fams.length > 0) {
+          familyIdSelect = document.createElement("select");
+          for (const fm of fams) {
+            const fo = el("option", "", fm.name || fm.familyId);
+            fo.value = fm.familyId;
+            familyIdSelect.appendChild(fo);
+          }
+          const fLbl = el("label", "space-form-field hidden");
+          fLbl.appendChild(el("span", "", "משפחה"));
+          fLbl.appendChild(familyIdSelect);
+          scopeSelect.addEventListener("change", () => {
+            fLbl.classList.toggle("hidden", scopeSelect.value !== "family_shared");
+          });
+          scopeWrap.appendChild(fLbl);
+        }
+      }).catch(() => undefined);
+      form.appendChild(scopeWrap);
       form.appendChild(submitBtn);
 
       const recreateBtn = el("button", "btn ghost", "💳 צור מחדש מעקב מינויים");
@@ -1018,7 +1054,13 @@
               title: titleInput.value.trim(),
               description: descInput.value.trim(),
               icon: iconSelect.value,
-              scope: "private",
+              scope: scopeSelect ? scopeSelect.value : "private",
+              familyId:
+                scopeSelect &&
+                scopeSelect.value === "family_shared" &&
+                familyIdSelect
+                  ? familyIdSelect.value
+                  : undefined,
               noHardDelete: true,
               fields: [
                 {key: "details", label: "פרטים", type: "text", showInCard: true},
@@ -1133,8 +1175,124 @@
     deleteSpaceBtn.addEventListener("click", openDeleteSpaceModal);
   }
 
+  async function openPromoteModal(routine, onLinked) {
+    openModal(`קידום למרחב: ${routine.title}`, async (body) => {
+      body.appendChild(el("div", "muted", "מנתח את הרוטינה ומכין הצעת סכמה..."));
+      try {
+        const preview = await apiFetch(
+          `/assistant/api/routines/${encodeURIComponent(routine.routineId)}/promote/preview`,
+          {method: "POST", body: JSON.stringify({})}
+        );
+        body.textContent = "";
+        if (preview.alreadyLinked && preview.spaceId) {
+          body.appendChild(el("p", "", "הרוטינה כבר מקושרת למרחב."));
+          const openBtn = el("button", "btn primary", "פתח מרחב");
+          openBtn.type = "button";
+          openBtn.addEventListener("click", async () => {
+            closeModal();
+            if (typeof onLinked === "function") await onLinked();
+            const tabSp = document.getElementById("tab-spaces");
+            if (tabSp) tabSp.click();
+            await openSpace({id: preview.spaceId});
+          });
+          body.appendChild(openBtn);
+          return;
+        }
+        if (!preview.suitable || !preview.draft) {
+          body.appendChild(
+            el(
+              "p",
+              "",
+              preview.reasonHe ||
+                "שגרה זו מתאימה יותר כסיכום בצ׳אט או מסמך, ולא כמרחב מעקב חי."
+            )
+          );
+          const okBtn = el("button", "btn ghost", "סגור");
+          okBtn.type = "button";
+          okBtn.addEventListener("click", closeModal);
+          body.appendChild(okBtn);
+          return;
+        }
+
+        const draft = preview.draft;
+        const form = el("form", "space-form");
+        const titleInput = document.createElement("input");
+        titleInput.type = "text";
+        titleInput.required = true;
+        titleInput.value = draft.title;
+        const tLbl = el("label", "space-form-field");
+        tLbl.appendChild(el("span", "", `שם המרחב (${draft.icon || "📌"})`));
+        tLbl.appendChild(titleInput);
+        form.appendChild(tLbl);
+
+        if (draft.description) {
+          form.appendChild(el("p", "muted", draft.description));
+        }
+
+        const fieldsBox = el("div", "space-section-box");
+        fieldsBox.appendChild(el("div", "space-section-title", "שדות מוצעים"));
+        const fl = el("div", "space-section-items");
+        for (const f of draft.fields || []) {
+          fl.appendChild(el("span", "space-section-chip", `${f.label} (${f.type})`));
+        }
+        fieldsBox.appendChild(fl);
+        form.appendChild(fieldsBox);
+
+        const stBox = el("div", "space-section-box");
+        stBox.appendChild(el("div", "space-section-title", "סטטוסים מוצעים"));
+        const sl = el("div", "space-section-items");
+        for (const s of draft.statuses || []) {
+          sl.appendChild(
+            el("span", `space-pill ${COLOR_CLASS[s.color] || "status-gray"}`, s.label)
+          );
+        }
+        stBox.appendChild(sl);
+        form.appendChild(stBox);
+
+        const actions = el("div", "space-flag-actions");
+        const confirmBtn = el("button", "btn primary", "צור מרחב");
+        confirmBtn.type = "submit";
+        const cancelBtn = el("button", "btn ghost", "ביטול");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeModal);
+        actions.appendChild(confirmBtn);
+        actions.appendChild(cancelBtn);
+        form.appendChild(actions);
+
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          confirmBtn.disabled = true;
+          try {
+            const res = await apiFetch(
+              `/assistant/api/routines/${encodeURIComponent(routine.routineId)}/promote/confirm`,
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  draft: {...draft, title: titleInput.value.trim()},
+                }),
+              }
+            );
+            closeModal();
+            if (typeof onLinked === "function") await onLinked();
+            const tabSp = document.getElementById("tab-spaces");
+            if (tabSp) tabSp.click();
+            await openSpace({id: res.spaceId});
+          } catch (err) {
+            confirmBtn.disabled = false;
+            showFeedback(`שגיאה בקידום רוטינה: ${err.message}`, true);
+          }
+        });
+        body.appendChild(form);
+      } catch (err) {
+        body.textContent = "";
+        body.appendChild(el("p", "space-date-stale", `שגיאה: ${err.message}`));
+      }
+    });
+  }
+
   window.TikTakSpaces = {
     open: loadLibrary,
     openSpace,
+    openPromoteModal,
   };
 })();

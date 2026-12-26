@@ -97,6 +97,11 @@ import {
   runDailySubscriptionsDateCheck,
   SubscriptionSyncTaskPayload,
 } from "./subscriptionsSpace.js";
+import {
+  handleListUserFamilies,
+  handlePromoteRoutineConfirm,
+  handlePromoteRoutinePreview,
+} from "./spacePromote.js";
 import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
 import {
   handleGetTrace,
@@ -647,6 +652,35 @@ export function createAssistantApp(
       await handleListSpaces(r, s, d);
     })(req, res);
   });
+  app.get("/assistant/api/spaces/families", wrap(handleListUserFamilies));
+  app.post(
+    "/assistant/api/routines/:routineId/promote/preview",
+    (req, res) => wrap((r, s, d) =>
+      handlePromoteRoutinePreview(
+        r,
+        s,
+        {
+          ...d,
+          projectId: process.env.GCLOUD_PROJECT || "familyai-assistant",
+        },
+        req.params.routineId
+      )
+    )(req, res)
+  );
+  app.post(
+    "/assistant/api/routines/:routineId/promote/confirm",
+    (req, res) => wrap((r, s, d) =>
+      handlePromoteRoutineConfirm(
+        r,
+        s,
+        {
+          ...d,
+          projectId: process.env.GCLOUD_PROJECT || "familyai-assistant",
+        },
+        req.params.routineId
+      )
+    )(req, res)
+  );
   app.get("/assistant/api/spaces/subscriptions/status", (req, res) =>
     wrap((r, s, d) =>
       handleGetSubscriptionsStatus(r, s, {

@@ -3176,6 +3176,26 @@
     await loadMemories();
       });
 
+      const spaceBtn = document.createElement("button");
+      spaceBtn.type = "button";
+      spaceBtn.className = r.linkedSpaceId ? "btn ghost" : "btn primary";
+      spaceBtn.textContent = r.linkedSpaceId ? "פתח מרחב" : "+ הוסף כמרחב";
+      spaceBtn.addEventListener("click", async () => {
+        if (r.linkedSpaceId) {
+          setActivePortalTab("spaces");
+          if (window.TikTakSpaces?.openSpace) {
+            await window.TikTakSpaces.openSpace({id: r.linkedSpaceId});
+          }
+          return;
+        }
+        if (window.TikTakSpaces?.openPromoteModal) {
+          await window.TikTakSpaces.openPromoteModal(r, async () => {
+            await loadRoutines();
+          });
+        }
+      });
+
+      btns.appendChild(spaceBtn);
       btns.appendChild(toggleBtn);
       btns.appendChild(editBtn);
       btns.appendChild(runBtn);

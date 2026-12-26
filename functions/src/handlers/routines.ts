@@ -364,6 +364,7 @@ export async function handleListRoutines(
       routineId: d.id,
       title: data.title,
       prompt: data.prompt,
+      linkedSpaceId: data.linkedSpaceId ?? null,
       days: data.days,
       time: data.time,
       tz: data.tz,
