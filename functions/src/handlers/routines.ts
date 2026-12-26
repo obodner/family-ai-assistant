@@ -39,7 +39,7 @@ import {
 } from "./magicLink.js";
 import {LlmTurnInput, LlmTurnResult} from "./chat.js";
 
-const MAX_ROUTINES_PER_USER = 5;
+export const MAX_ROUTINES_PER_USER = 10;
 const MAX_LATE_MS = 2 * 60 * 60 * 1000;
 const MAX_ROUTINE_TOOL_ITERS = 4;
 const MAX_TASK_PROPOSALS_PER_RUN = 5;
@@ -486,6 +486,18 @@ export async function handleDeleteRoutine(
     res.status(404).json({error: "Not found"});
     return;
   }
+  const routineData = snap.data() as RoutineDoc;
+  if (routineData.linkedSpaceId) {
+    const spaceRef = deps.db
+      .collection("users")
+      .doc(session.userId)
+      .collection("spaces")
+      .doc(routineData.linkedSpaceId);
+    const spaceSnap = await spaceRef.get();
+    if (spaceSnap.exists) {
+      await spaceRef.update({linkedRoutineId: null});
+    }
+  }
   await ref.delete();
   logAction("routine.deleted", {userId: session.userId, routineId});
   res.status(200).json({status: "deleted"});
@@ -667,6 +679,53 @@ export async function processRoutineRun(
   }
 
   const routine = routineSnap.data() as RoutineDoc;
+
+  // Linked Subscriptions Space routine delegates to incremental Gmail sync
+  if (routine.linkedSpaceId === "subscriptions") {
+    const spaceSnap = await userRef
+      .collection("spaces")
+      .doc("subscriptions")
+      .get();
+    if (!spaceSnap.exists || spaceSnap.data()?.isPaused) {
+      await routineRef.update({
+        lastRunAt: Timestamp.fromMillis(nowMs),
+        lastStatus: "skipped",
+      });
+      await runRef.update({
+        status: "skipped",
+        finishedAt: Timestamp.fromMillis(nowMs),
+      });
+      return "skipped";
+    }
+    const {processSubscriptionSyncJob} = await import(
+      "./subscriptionsSpace.js"
+    );
+    await processSubscriptionSyncJob(
+      {
+        db: deps.db,
+        projectId: deps.projectId,
+        clientId: deps.clientId,
+        clientSecret: deps.clientSecret,
+        vertexLocation: deps.vertexLocation,
+        nowMs: deps.nowMs,
+        sendWebPush: deps.sendWebPush,
+      },
+      {
+        userId,
+        jobId: `sync_${runKey}`,
+        mode: "incremental",
+      }
+    );
+    await routineRef.update({
+      lastRunAt: Timestamp.fromMillis(nowMs),
+      lastStatus: "executed",
+    });
+    await runRef.update({
+      status: "executed",
+      finishedAt: Timestamp.fromMillis(nowMs),
+    });
+    return "executed";
+  }
 
   // Skip if >2 hours late (scheduled runs only)
   if (!manual && nowMs - scheduledForMs > MAX_LATE_MS) {

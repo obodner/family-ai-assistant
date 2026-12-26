@@ -88,6 +88,15 @@ import {
   handleUpdateSpace,
   handleUpdateSpaceRecord,
 } from "./spaces.js";
+import {
+  ensureDefaultSubscriptionsSpace,
+  handleGetSubscriptionsStatus,
+  handleOptInSubscriptionsRoutine,
+  handleStartSubscriptionsScan,
+  processSubscriptionSyncJob,
+  runDailySubscriptionsDateCheck,
+  SubscriptionSyncTaskPayload,
+} from "./subscriptionsSpace.js";
 import {handleVoiceTranscribe, VoiceDeps} from "./voice.js";
 import {
   handleGetTrace,
@@ -626,7 +635,56 @@ export function createAssistantApp(
   );
   app.get("/assistant/api/routines", wrap(handleListRoutines));
   // Generic Spaces Engine (Phase 1)
-  app.get("/assistant/api/spaces", wrap(handleListSpaces));
+  app.get("/assistant/api/spaces", async (req, res) => {
+    await wrap(async (r, s, d) => {
+      const session = await resolveSession(r, d);
+      if (session) {
+        await ensureDefaultSubscriptionsSpace({
+          db: d.db,
+          userId: session.userId,
+        });
+      }
+      await handleListSpaces(r, s, d);
+    })(req, res);
+  });
+  app.get("/assistant/api/spaces/subscriptions/status", (req, res) =>
+    wrap((r, s, d) =>
+      handleGetSubscriptionsStatus(r, s, {
+        ...d,
+        enqueueSubscriptionScan: async (
+          payload: SubscriptionSyncTaskPayload
+        ) => {
+          const queue = getFunctions().taskQueue(
+            "locations/europe-west1/functions/processSubscriptionSyncTask"
+          );
+          await queue.enqueue(payload);
+        },
+      })
+    )(req, res)
+  );
+  app.post("/assistant/api/spaces/subscriptions/scan", (req, res) =>
+    wrap((r, s, d) =>
+      handleStartSubscriptionsScan(r, s, {
+        ...d,
+        enqueueSubscriptionScan: async (
+          payload: SubscriptionSyncTaskPayload
+        ) => {
+          const queue = getFunctions().taskQueue(
+            "locations/europe-west1/functions/processSubscriptionSyncTask"
+          );
+          await queue.enqueue(payload);
+        },
+      })
+    )(req, res)
+  );
+  app.post("/assistant/api/spaces/subscriptions/routine/opt-in", (req, res) =>
+    wrap((r, s, d) =>
+      handleOptInSubscriptionsRoutine(r, s, {
+        ...d,
+        enqueueSubscriptionScan: async () => undefined,
+      })
+    )(req, res)
+  );
   app.post("/assistant/api/spaces", wrap(handleCreateSpace));
   app.patch(
     "/assistant/api/spaces/:spaceId",
@@ -994,6 +1052,56 @@ export const processResearchJobTask = onTaskDispatched(
       },
       payload
     );
+  }
+);
+
+/**
+ * Cloud Tasks worker executing a Gmail subscription sync/scan job.
+ */
+export const processSubscriptionSyncTask = onTaskDispatched(
+  {
+    region: "europe-west1",
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    retryConfig: {maxAttempts: 1, minBackoffSeconds: 10},
+    rateLimits: {maxConcurrentDispatches: 10},
+    secrets: [googleOAuthClientId, googleOAuthClientSecret, vapidPrivateKey],
+  },
+  async (req) => {
+    const payload = req.data as SubscriptionSyncTaskPayload;
+    const projectId = process.env.GCLOUD_PROJECT || "familyai-assistant";
+    const privKey = vapidPrivateKey.value();
+    await processSubscriptionSyncJob(
+      {
+        db: getDefaultFirestore(),
+        projectId,
+        clientId: googleOAuthClientId.value(),
+        clientSecret: googleOAuthClientSecret.value(),
+        sendWebPush: (sub, pushPayload) =>
+          sendDefaultWebPush(sub, pushPayload, privKey),
+      },
+      payload
+    );
+  }
+);
+
+/**
+ * Daily zero-LLM date check across all stored `subscriptions` Spaces.
+ */
+export const dailySubscriptionsDateCheck = onSchedule(
+  {
+    schedule: "0 8 * * *",
+    timeZone: "Asia/Jerusalem",
+    region: "europe-west1",
+    secrets: [vapidPrivateKey],
+  },
+  async () => {
+    const privKey = vapidPrivateKey.value();
+    await runDailySubscriptionsDateCheck({
+      db: getDefaultFirestore(),
+      sendWebPush: (sub, pushPayload) =>
+        sendDefaultWebPush(sub, pushPayload, privKey),
+    });
   }
 );
 

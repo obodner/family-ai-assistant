@@ -260,6 +260,9 @@ describe("Spaces Phase 1 — Schema, Normalization & Isolation", () => {
   it("normalizes names and separates two subs from one vendor", () => {
     expect(normalizeEntityName("NETFLIX.COM")).toBe("netflix");
     expect(normalizeEntityName("Netflix")).toBe("netflix");
+    expect(normalizeEntityName("Apple Services")).toBe(
+      normalizeEntityName("Apple")
+    );
     const k1 = buildSeedKey("Apple", "iCloud 200GB");
     const k2 = buildSeedKey("Apple", "Apple Music");
     expect(k1).not.toBe(k2);

@@ -88,7 +88,15 @@ export function normalizeEntityName(raw: string): string {
     .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .toLowerCase()
     .trim()
-    .replace(/\b(co\.il|org\.il|com|net|org|io|app|inc|ltd|llc)\b\.?/gi, "")
+    .replace(
+      new RegExp(
+        "\\b(co\\.il|org\\.il|com|net|org|io|app|inc|ltd|llc|" +
+        "services|service|billing|subscriptions|subscription|" +
+        "payments|payment)\\b\\.?",
+        "gi"
+      ),
+      ""
+    )
     .replace(/[^a-z0-9\u0590-\u05ff\s-]/g, " ")
     .replace(/\s+/g, " ")
     .replace(/-+/g, "-")

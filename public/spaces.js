@@ -43,6 +43,7 @@
   const titleRowEl = document.getElementById("space-detail-title-row");
   const pausedBannerEl = document.getElementById("space-paused-banner");
   const syncErrorBannerEl = document.getElementById("space-sync-error-banner");
+  const syncPanelEl = document.getElementById("space-sync-panel");
   const summaryEl = document.getElementById("space-summary");
   const sectionsEl = document.getElementById("space-sections");
   const pillsEl = document.getElementById("space-status-pills");
@@ -56,6 +57,15 @@
   let activeRecords = [];
   let activeStatusFilter = "all";
   let feedbackTimer = null;
+  let scanPollTimer = null;
+  let wasScanActive = false;
+
+  function stopScanPolling() {
+    if (scanPollTimer) {
+      clearTimeout(scanPollTimer);
+      scanPollTimer = null;
+    }
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -144,6 +154,8 @@
   }
 
   function showLibraryView() {
+    stopScanPolling();
+    wasScanActive = false;
     activeSpace = null;
     activeRecords = [];
     menuEl.classList.add("hidden");
@@ -553,6 +565,150 @@
     }
   }
 
+  async function renderSyncPanel(space, records) {
+    if (!syncPanelEl) return;
+    if (space.syncPipelineId !== "gmail_subscriptions") {
+      syncPanelEl.classList.add("hidden");
+      syncPanelEl.textContent = "";
+      return;
+    }
+
+    syncPanelEl.classList.remove("hidden");
+    syncPanelEl.textContent = "";
+    syncPanelEl.appendChild(el("div", "muted", "בודק חיבור Gmail..."));
+
+    try {
+      const status = await apiFetch(`${API_BASE}/subscriptions/status`);
+      syncPanelEl.textContent = "";
+
+      if (!status.hasGmailReadonly || status.needsReconnect) {
+        syncPanelEl.appendChild(
+          el(
+            "div",
+            "",
+            status.needsReconnect
+              ? "פג תוקף החיבור ל־Gmail (חיבור בדיקה פג לאחר 7 ימים) — יש להתחבר מחדש כדי להמשיך בסנכרון."
+              : "כדי לאתר מינויים מה־Gmail יש לחבר הרשאת gmail.readonly (קריאה בלבד)."
+          )
+        );
+        const goBtn = el("button", "btn btn-sm primary", "התחבר מחדש ל־Gmail");
+        goBtn.type = "button";
+        goBtn.addEventListener("click", () => {
+          const tabConn = document.getElementById("tab-connectors");
+          if (tabConn) tabConn.click();
+        });
+        syncPanelEl.appendChild(goBtn);
+        return;
+      }
+
+      const scan = status.latestScan;
+      const isScanActive =
+        scan && (scan.status === "queued" || scan.status === "running");
+      if (isScanActive) {
+        wasScanActive = true;
+        syncPanelEl.appendChild(
+          el("div", "", `סורק Gmail... (${scan.scanned || 0}/${scan.total || "..."})`)
+        );
+        stopScanPolling();
+        scanPollTimer = setTimeout(() => {
+          if (activeSpace && activeSpace.syncPipelineId === "gmail_subscriptions") {
+            renderSyncPanel(activeSpace, activeRecords);
+          }
+        }, 3000);
+      } else {
+        stopScanPolling();
+        if (wasScanActive && scan) {
+          wasScanActive = false;
+          if (scan.status === "completed") {
+            const found = scan.createdCount || 0;
+            showFeedback(
+              found > 0
+                ? `הסריקה הושלמה — נמצאו ${found} מינויים חדשים`
+                : "הסריקה הושלמה — לא נמצאו מינויים חדשים",
+              false
+            );
+          } else if (scan.errorMessageHe) {
+            showFeedback(scan.errorMessageHe, true);
+          }
+          await refreshActiveSpace();
+          return;
+        }
+        const hideStaleAuthErr =
+          scan && scan.status === "auth_expired" && !status.needsReconnect;
+        if (scan && scan.status === "completed" && records.length === 0) {
+          syncPanelEl.appendChild(
+            el("div", "muted", "הסריקה הושלמה — לא נמצאו מינויים בשנה האחרונה.")
+          );
+        } else if (scan && scan.errorMessageHe && !hideStaleAuthErr) {
+          syncPanelEl.appendChild(el("div", "space-date-stale", scan.errorMessageHe));
+        } else if (records.length === 0) {
+          syncPanelEl.appendChild(
+            el("div", "", "רוצה לסרוק את ה־Gmail מהשנה האחרונה כדי למלא את מעקב המינויים?")
+          );
+        }
+      }
+
+      const row = el("div", "space-flag-actions");
+      const scanBtn = el(
+        "button",
+        records.length === 0 ? "btn btn-sm primary" : "btn btn-sm ghost",
+        "סרוק Gmail מהשנה האחרונה"
+      );
+      scanBtn.type = "button";
+      scanBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`${API_BASE}/subscriptions/scan`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          showFeedback("סריקת Gmail התחילה ברקע", false);
+          wasScanActive = true;
+          await renderSyncPanel(space, records);
+        } catch (err) {
+          showFeedback(`שגיאה בהפעלת סריקה: ${err.message}`, true);
+        }
+      });
+      row.appendChild(scanBtn);
+
+      if (!status.routineOptedIn) {
+        const optInBtn = el(
+          "button",
+          "btn btn-sm ghost",
+          "הפעל עדכון שבועי מ־Gmail"
+        );
+        optInBtn.type = "button";
+        optInBtn.addEventListener("click", async () => {
+          try {
+            await apiFetch(`${API_BASE}/subscriptions/routine/opt-in`, {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            showFeedback("העדכון השבועי הופעל (יום א׳ בבוקר)", false);
+            await refreshActiveSpace();
+          } catch (err) {
+            showFeedback(err.message, true);
+          }
+        });
+        row.appendChild(optInBtn);
+      } else {
+        row.appendChild(
+          el("span", "space-pill pill-blue", "עדכון שבועי פעיל (א׳ 09:00)")
+        );
+      }
+      syncPanelEl.appendChild(row);
+      syncPanelEl.appendChild(
+        el(
+          "div",
+          "muted space-last-update",
+          "תקופות ניסיון קצרות מאוד (פחות משבוע) שנפתחו והסתיימו בין שני ימי ראשון עלולות לא להיתפס."
+        )
+      );
+    } catch (err) {
+      syncPanelEl.textContent = "";
+      syncPanelEl.appendChild(el("div", "muted", `שגיאה בבדיקת Gmail: ${err.message}`));
+    }
+  }
+
   function renderSpaceDetail() {
     if (!activeSpace) return;
     titleRowEl.textContent = "";
@@ -576,7 +732,15 @@
     pausedBannerEl.classList.toggle("hidden", !activeSpace.isPaused);
     togglePauseBtn.textContent = activeSpace.isPaused ? "המשך עדכונים" : "השהה מרחב";
 
-    if (activeSpace.lastSyncError && activeSpace.lastSyncError.messageHe) {
+    const hideDupReconnectBanner =
+      activeSpace.syncPipelineId === "gmail_subscriptions" &&
+      activeSpace.lastSyncError &&
+      activeSpace.lastSyncError.code === "gmail_reconnect_required";
+    if (
+      activeSpace.lastSyncError &&
+      activeSpace.lastSyncError.messageHe &&
+      !hideDupReconnectBanner
+    ) {
       syncErrorBannerEl.textContent = activeSpace.lastSyncError.messageHe;
       syncErrorBannerEl.classList.remove("hidden");
     } else {
@@ -587,6 +751,7 @@
     renderSections(activeSpace, activeRecords);
     renderStatusPills(activeSpace, activeRecords);
     renderRecordsList(activeSpace, activeRecords);
+    renderSyncPanel(activeSpace, activeRecords);
   }
 
   async function refreshActiveSpace() {
@@ -784,6 +949,65 @@
       const submitBtn = el("button", "btn primary", "צור מרחב");
       submitBtn.type = "submit";
       form.appendChild(submitBtn);
+
+      const recreateBtn = el("button", "btn ghost", "💳 צור מחדש מעקב מינויים");
+      recreateBtn.type = "button";
+      recreateBtn.addEventListener("click", async () => {
+        try {
+          const data = await apiFetch(API_BASE, {
+            method: "POST",
+            body: JSON.stringify({
+              reservedId: "subscriptions",
+              title: "מעקב מינויים",
+              description: "מעקב חי אחר מינויים, תקופות ניסיון וחידושים קרובים.",
+              icon: "💳",
+              scope: "private",
+              syncPipelineId: "gmail_subscriptions",
+              noHardDelete: true,
+              fields: [
+                {key: "amount", label: "סכום", type: "currency", role: "primaryAmount", showInCard: true},
+                {key: "currency", label: "מטבע", type: "select", role: "currency", showInCard: false, options: [{value: "ILS", label: "₪"}, {value: "USD", label: "$"}, {value: "EUR", label: "€"}, {value: "OTHER", label: "אחר"}]},
+                {key: "cadence", label: "תדירות", type: "select", role: "cadence", showInCard: true, options: [{value: "monthly", label: "חודשי"}, {value: "yearly", label: "שנתי"}, {value: "weekly", label: "שבועי"}, {value: "usage-based", label: "לפי שימוש"}]},
+                {key: "nextRenewalDate", label: "חידוש הבא", type: "date", role: "dueDate", showInCard: true},
+                {key: "freeTrialEndDate", label: "סיום תקופת ניסיון", type: "date", role: "secondaryDueDate", showInCard: true},
+                {key: "lastReceiptDate", label: "קבלה אחרונה", type: "date", role: "receiptDate", showInCard: true},
+              ],
+              statuses: [
+                {key: "active", label: "פעיל", color: "green", isDefaultManual: true},
+                {key: "check", label: "לבדיקה", color: "amber", isDefaultNew: true},
+                {key: "keep_as_is", label: "להשאיר כמו שהוא", color: "blue"},
+                {key: "cancelled", label: "בוטל", color: "gray", isArchived: true},
+              ],
+              summaryConfig: {
+                mode: "sum_by_role",
+                amountFieldKey: "amount",
+                currencyFieldKey: "currency",
+                cadenceFieldKey: "cadence",
+                includedStatuses: ["active", "keep_as_is"],
+                includedCadence: "monthly",
+                primaryCurrency: "ILS",
+                primaryLabelHe: "סה״כ חודשי ידוע",
+                excludedBuckets: [
+                  {key: "review", labelHe: "בבחינה"},
+                  {key: "yearly", labelHe: "שנתיים"},
+                  {key: "weekly", labelHe: "שבועיים"},
+                  {key: "foreign_currency", labelHe: "במט״ח"},
+                  {key: "usage_based", labelHe: "לפי שימוש"},
+                ],
+              },
+              sections: [
+                {id: "decisions", titleHe: "החלטות קרובות", statuses: ["check"], includeFlagged: true, excludeIdsFromPreviousSections: true, sortOrder: "date_asc", nullDateOrder: "last", maxItems: 10},
+                {id: "renewals", titleHe: "חידושים קרובים", statuses: ["active", "keep_as_is"], dateRole: "nearest_of_due_dates", withinDays: 14, excludeIdsFromPreviousSections: true, sortOrder: "date_asc", nullDateOrder: "last", maxItems: 10},
+              ],
+            }),
+          });
+          closeModal();
+          await openSpace(data.space);
+        } catch (err) {
+          showFeedback(`לא ניתן ליצור מחדש: ${err.message}`, true);
+        }
+      });
+      form.appendChild(recreateBtn);
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
